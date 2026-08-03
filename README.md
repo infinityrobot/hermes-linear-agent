@@ -30,15 +30,28 @@ hermes gateway setup
 
 The plugin ID is `linear-agent`; the gateway platform and toolset key remain `linear_agent`.
 
+## Create the Linear app and webhooks
+
+1. In Linear, open **Settings → API → Applications → New application**.
+2. Install the app with `actor=app` so every mutation is attributed to the agent rather than a person's token.
+3. Add `app:mentionable` and `app:assignable` plus the normal `read,write` scopes. Hermes still keeps mutations disabled until their `mutation_policy` keys are enabled.
+4. Enable client credentials. Linear shows the client secret once; store it in the active Hermes profile's `.env`, never in `config.yaml` or Git.
+5. Enable **Agent Session** webhook events (`created` and `prompted`). Enable **Issue** events as well if the agent should handle delegation and issue updates.
+6. Configure a webhook signing secret and point Linear at the plugin's configured endpoint (default shown):
+
+   ```text
+   https://your-public-host.example/hermes/linear-agent
+   ```
+
+Linear cannot deliver to `localhost`. For local development, expose port `8651` (or your configured `webhook_port`) through a public HTTPS tunnel such as `cloudflared tunnel --url http://localhost:8651`, then use the tunnel URL plus `/hermes/linear-agent`.
+
 ## Recommended OAuth setup
 
 For Linear Agent/app attribution, use Linear OAuth 2.0 client credentials. Hermes stores the Linear OAuth app client ID/secret in the active profile `.env`. This plugin mints an app-actor access token with `grant_type=client_credentials`, caches it in profile-scoped plugin storage at `plugin-state/linear-agent/oauth.json`, and gets a new token before expiry or after a Linear GraphQL 401. No browser flow or refresh token is required.
 
 Fastest path: `hermes gateway setup` → **Linear Agent** — the wizard prompts for credentials, verifies them against Linear, auto-detects the app user ID, and builds the allowlist interactively. Manual steps below.
 
-1. In Linear, create or open the OAuth application for the agent and enable/use client credentials for the app.
-
-2. Add the OAuth app credentials to the profile `.env`:
+1. With the Linear application and client credentials configured as above, add the OAuth app credentials to the profile `.env`:
 
    ```bash
    LINEAR_AGENT_CLIENT_ID=...
@@ -46,7 +59,7 @@ Fastest path: `hermes gateway setup` → **Linear Agent** — the wizard prompts
    LINEAR_AGENT_OAUTH_SCOPES=read,write
    ```
 
-3. Optional one-time mint/test for a pip or source installation:
+2. Optional one-time mint/test for a pip or source installation:
 
    ```bash
    hermes-linear-agent-oauth \
@@ -56,7 +69,7 @@ Fastest path: `hermes gateway setup` → **Linear Agent** — the wizard prompts
 
    The helper reads `LINEAR_AGENT_CLIENT_ID` and `LINEAR_AGENT_CLIENT_SECRET` from the profile `.env`, writes the cached access token/expiry to plugin-owned state, and does not print token values. Runtime token reissue works from the client ID/secret even if the cached token is absent. Git-only installations can use `hermes gateway setup` instead.
 
-4. Restart the profile gateway:
+3. Restart the profile gateway:
 
    ```bash
    hermes gateway restart
@@ -180,6 +193,16 @@ https://your-public-host.example/hermes/linear-agent
 ```
 
 For local development, expose the configured port with a tunnel and use the tunnel HTTPS URL.
+
+## Smoke test and troubleshooting
+
+After starting the gateway:
+
+1. @-mention the agent on an issue. The session should acknowledge promptly and return an app-attributed response.
+2. Delegate an issue to the agent. With `mutation_policy.update_issues: true`, it should move to the team's first started state unless it is in triage.
+3. Ask the agent to change an issue field and confirm Linear attributes the write to the app identity.
+
+If nothing happens, inspect the active profile's `logs/gateway.log`. The usual causes are an invalid or missing webhook signature, an unauthorized Linear user, a tunnel pointing at the wrong port/path, or a write correctly rejected by the fail-closed `mutation_policy`.
 
 ## Notes
 
