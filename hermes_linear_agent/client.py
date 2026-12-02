@@ -761,13 +761,17 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
     # --- Read helpers ---
     @staticmethod
     def _team_filter(team: str) -> dict[str, Any]:
-        """UUID-ish values filter by team id; short values are team keys."""
+        """Match a team by UUID, or by key (``ENG``) or name (``Engineering``) ignoring case.
+
+        The one team matcher for every lookup (issues, cycles, projects,
+        labels, workflow states), so a value that works in one works in all.
+        """
         value = str(team or "").strip()
         if not value:
             return {}
         if _UUID_RE.match(value):
             return {"id": {"eq": value}}
-        return {"key": {"eq": value}}
+        return {"or": [{"key": {"eqIgnoreCase": value}}, {"name": {"eqIgnoreCase": value}}]}
 
     async def _list_nodes(
         self,
@@ -816,8 +820,7 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
           teams(first: 2, filter: $filter) { nodes { id key name } }
         }
         """
-        team_filter = {"or": [{"key": {"eqIgnoreCase": value}}, {"name": {"eqIgnoreCase": value}}]}
-        teams = await self._list_nodes(q, "teams", {"filter": team_filter})
+        teams = await self._list_nodes(q, "teams", {"filter": self._team_filter(value)})
         if not teams:
             raise LinearApiError(f"No team found matching '{value}' (by id, key or name)")
         # A key match is exact; prefer it over a team whose name happens to equal another's key.

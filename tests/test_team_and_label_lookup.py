@@ -81,5 +81,21 @@ async def test_label_lookup_can_include_workspace_labels():
     await client.list_issue_labels(team="ENG")
 
     with_workspace, team_only = (v["filter"] for _, v in client.requests)
-    assert with_workspace == {"or": [{"team": {"key": {"eq": "ENG"}}}, {"team": {"null": True}}]}
-    assert team_only == {"team": {"key": {"eq": "ENG"}}}
+    assert with_workspace == {
+        "or": [
+            {"team": {"or": [{"key": {"eqIgnoreCase": "ENG"}}, {"name": {"eqIgnoreCase": "ENG"}}]}},
+            {"team": {"null": True}},
+        ]
+    }
+    assert team_only == {"team": {"or": [{"key": {"eqIgnoreCase": "ENG"}}, {"name": {"eqIgnoreCase": "ENG"}}]}}
+
+
+@pytest.mark.asyncio
+async def test_labels_match_a_team_name_like_statuses_do():
+    """One team matcher: a team name that resolves statuses also scopes labels."""
+    client = _RecordingClient()
+    await client.list_issue_labels(team="engineering")
+    ((_, variables),) = client.requests
+    assert variables["filter"]["team"] == {
+        "or": [{"key": {"eqIgnoreCase": "engineering"}}, {"name": {"eqIgnoreCase": "engineering"}}]
+    }

@@ -254,7 +254,9 @@ async def test_team_filter_builds_key_and_id_filters():
     client = _CaptureVariablesClient()
 
     await client.list_issues(team="ENG")
-    assert client.variables[-1]["filter"]["team"] == {"key": {"eq": "ENG"}}
+    assert client.variables[-1]["filter"]["team"] == {
+        "or": [{"key": {"eqIgnoreCase": "ENG"}}, {"name": {"eqIgnoreCase": "ENG"}}]
+    }
 
     team_id = "12345678-1234-1234-1234-123456789abc"
     await client.list_projects(team=team_id)
@@ -1595,3 +1597,26 @@ async def test_update_issue_flags_a_partial_relation_failure():
 
     assert result.startswith("⚠️ Partly updated ENG-1")
     assert "failed to" in result
+
+
+@pytest.mark.asyncio
+async def test_session_tools_refuse_synthetic_issue_update_turns(monkeypatch):
+    from hermes_linear_agent import tools as t
+
+    _linear_turn(monkeypatch, "update:issue-1")
+    adapter = _adapter_with_plan_client()
+
+    plan = await t.linear_agent_update_plan(plan=["step"])
+    links = await t.linear_agent_set_session_links(links=["https://x.example"])
+
+    assert "only available inside a Linear agent session" in plan
+    assert "only available inside a Linear agent session" in links
+    assert adapter._client.calls == []
+
+
+def test_session_tool_schemas_do_not_require_a_session_id():
+    from hermes_linear_agent.tools import _TOOLS
+
+    schemas = {schema["name"]: schema for _handler, schema, _emoji in _TOOLS}
+    assert schemas["linear_agent_update_plan"]["parameters"]["required"] == ["plan"]
+    assert schemas["linear_agent_set_session_links"]["parameters"]["required"] == ["links"]
