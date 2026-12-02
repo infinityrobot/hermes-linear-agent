@@ -1,0 +1,85 @@
+"""Per-profile adapter registry under Hermes' multiplexing gateway."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+
+import pytest
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+from hermes_linear_agent import registry
+
+
+class _Adapter:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.profile_key = registry.current_profile_key()
+
+
+@contextmanager
+def _profile(home):
+    token = set_hermes_home_override(str(home))
+    try:
+        yield
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.fixture
+def homes(monkeypatch, tmp_path):
+    launch, other = tmp_path / "launch", tmp_path / "other"
+    launch.mkdir()
+    other.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    registry.clear_adapters()
+    yield launch, other
+    registry.clear_adapters()
+
+
+def test_each_profile_resolves_its_own_adapter(homes):
+    launch, other = homes
+    with _profile(launch):
+        launch_adapter = _Adapter("launch")
+        registry.register_adapter(launch_adapter)
+    with _profile(other):
+        other_adapter = _Adapter("other")
+        registry.register_adapter(other_adapter)
+
+    with _profile(launch):
+        assert registry.get_active_adapter() is launch_adapter
+    with _profile(other):
+        assert registry.get_active_adapter() is other_adapter
+
+
+def test_a_profile_without_an_adapter_never_borrows_another(homes):
+    launch, other = homes
+    with _profile(other):
+        registry.register_adapter(_Adapter("other"))
+    with _profile(launch), pytest.raises(RuntimeError, match="not currently connected"):
+        registry.get_active_adapter()
+
+
+def test_disconnecting_one_profile_keeps_the_others_connected(homes):
+    launch, other = homes
+    with _profile(launch):
+        launch_adapter = _Adapter("launch")
+        registry.register_adapter(launch_adapter)
+    with _profile(other):
+        other_adapter = _Adapter("other")
+        registry.register_adapter(other_adapter)
+        registry.unregister_adapter(other_adapter)
+
+    with _profile(launch):
+        assert registry.get_active_adapter() is launch_adapter
+    with _profile(other), pytest.raises(RuntimeError):
+        registry.get_active_adapter()
+
+
+def test_a_stale_adapter_cannot_unregister_its_replacement(homes):
+    launch, _other = homes
+    with _profile(launch):
+        old, new = _Adapter("old"), _Adapter("new")
+        registry.register_adapter(old)
+        registry.register_adapter(new)
+        registry.unregister_adapter(old)
+        assert registry.get_active_adapter() is new

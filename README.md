@@ -202,7 +202,7 @@ For local development, expose the configured port with a tunnel and use the tunn
 
 Current Hermes runs one gateway per host: the default profile's process serves every profile. When the plugin is installed in a named profile (for example `~/.hermes/profiles/<profile>/plugins/linear-agent`):
 
-- Keep `LINEAR_AGENT_*` settings in **that profile's** `.env`. A served profile's `.env` is never loaded into `os.environ`; the plugin reads it through Hermes' profile secret scope (`agent.secret_scope`). Plugin versions before this change read `os.environ` and so saw the default profile's environment. On those versions a secondary profile is never env-enabled and rejects every delivery with `Webhook secret not configured`. To work around it there, reference the values from the profile's `config.yaml` (`webhook_secret: ${LINEAR_AGENT_WEBHOOK_SECRET}` and so on); Hermes expands `${VAR}` under the profile's scope.
+- Keep `LINEAR_AGENT_*` settings in **that profile's** `.env`. A served profile's `.env` is never loaded into `os.environ`; the plugin reads it through Hermes' profile secret scope (`agent.secret_scope`). Plugin versions before this change read `os.environ` and so saw the default profile's environment. On those versions a secondary profile is never env-enabled and rejects every delivery with `Webhook secret not configured`. To work around it there, reference the values from the profile's `config.yaml` under `linear_agent.extra:` (for example `webhook_secret: ${LINEAR_AGENT_WEBHOOK_SECRET}`); Hermes expands `${VAR}` under the profile's scope. Use `extra:` rather than top-level keys: on those versions a top-level `webhook_secret` or `access_token` is ignored whenever the default profile sets the same variable.
 - Give each profile that runs the adapter its own `webhook_port`.
 - Behind a tunnel, bind locally (`webhook_host: 127.0.0.1`) and point the tunnel's origin at `http://127.0.0.1:<port>` rather than `localhost`, which cloudflared tries over IPv6 (`[::1]`) first.
 - After installing or updating the plugin, restart the gateway process with `hermes -p default gateway restart` so the new code is imported. `hermes -p <profile> gateway restart` reloads only that profile inside the running process.
@@ -217,7 +217,7 @@ After starting the gateway:
 
 If nothing happens, inspect the active profile's `logs/gateway.log`. The usual causes are an invalid or missing webhook signature, an unauthorized Linear user, a tunnel pointing at the wrong port/path, or a write correctly rejected by the fail-closed `mutation_policy`.
 
-- `Rejected webhook for unauthorized user/team user=<id>`: `LINEAR_AGENT_ALLOWED_USERS` lists the **people** allowed to use the agent, by Linear user ID. Do not put the app's own user ID (logged at startup as `Discovered app user id …`) there. To admit the whole workspace, set `LINEAR_AGENT_ALLOW_ALL_USERS=true`; `workspace_id` still restricts deliveries to your workspace.
+- `Rejected webhook for unauthorized user/team user=<id>`: `LINEAR_AGENT_ALLOWED_USERS` lists the **people** allowed to use the agent, by Linear user ID. Do not put the app's own user ID (logged at startup as `Discovered app user id …`) there. To admit everyone, set `LINEAR_AGENT_ALLOW_ALL_USERS=true`, and also set `workspace_id` (`LINEAR_AGENT_WORKSPACE_ID`). Without it, deliveries from any workspace that has the app installed are accepted.
 - Linear's app settings list failed deliveries with the response body. `Webhook secret not configured` on a named profile is the multiplexing case above.
 
 ## Notes

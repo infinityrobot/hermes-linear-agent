@@ -46,7 +46,7 @@ from .oauth import (
     build_auth_token_update_callback,
     read_auth_token,
 )
-from .registry import set_active_adapter
+from .registry import current_profile_key, register_adapter, unregister_adapter
 from .webhook import (
     SUPPORTED_ACTIONS,
     LinearWebhookContext,
@@ -463,6 +463,9 @@ class LinearAgentAdapter(BasePlatformAdapter):
         client: LinearGraphQLClient | None = None,
     ) -> None:
         super().__init__(config=config, platform=Platform("linear_agent"))
+        # The profile this adapter serves. Hermes builds a profile's adapters inside
+        # that profile's scope, so the current home is the owning profile's home.
+        self.profile_key = current_profile_key()
         extra = config.extra or {}
         self._host = str(extra.get("webhook_host") or extra.get("host") or DEFAULT_HOST)
         # None-checked (not `or`-chained): an explicit 0 means "bind an
@@ -600,7 +603,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
             self._port,
             self._webhook_path,
         )
-        set_active_adapter(self)
+        register_adapter(self)
         # Resume only receipts that never entered the side-effecting phase.
         for identity, body, headers, profile in self._get_delivery_journal().pending():
             self._schedule_delivery(identity, headers, body, profile)
@@ -660,7 +663,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
                 logger.debug("[linear_agent] Failed to close GraphQL session", exc_info=True)
         self._release_platform_lock()
         self._mark_disconnected()
-        set_active_adapter(None)
+        unregister_adapter(self)
         logger.info("[linear_agent] Disconnected")
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
