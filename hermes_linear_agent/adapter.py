@@ -264,6 +264,22 @@ def _list_value(value: Any) -> list[str]:
     return []
 
 
+def _policy_flag(value: Any) -> bool:
+    """Whether one mutation_policy value enables its write: fail closed.
+
+    Only ``True``, the integer ``1`` or a truthy string (``true``/``1``/``yes``
+    /``on``) enables; anything else, including other numbers, lists and dicts,
+    disables. Stricter than ``_boolish``, which accepts any truthy value.
+    """
+    if value is True:
+        return True
+    if type(value) is int:
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUTHY_STRINGS
+    return False
+
+
 def _merge_policy(value: Any) -> dict[str, bool]:
     """The effective mutation policy: every known key as a real boolean.
 
@@ -291,9 +307,9 @@ def _merge_policy(value: Any) -> dict[str, bool]:
                     "[linear_agent] mutation_policy.%s is %r, not a boolean; treating it as %s",
                     key,
                     raw,
-                    _boolish(raw, False),
+                    _policy_flag(raw),
                 )
-            policy[key] = _boolish(raw, False)
+            policy[key] = _policy_flag(raw)
     return policy
 
 

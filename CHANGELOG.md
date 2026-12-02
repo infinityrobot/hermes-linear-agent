@@ -18,7 +18,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
-- `mutation_policy` fails closed for non-boolean values: each key is coerced (`true`/`1`/`yes`/`on` enable, anything else disables, with a warning) and the write gate requires exactly `True`. A quoted `"false"` or a `${VAR}` expanding to `"no"` previously enabled the write by being a non-empty string.
+- `mutation_policy` fails closed for non-boolean values: each key is coerced (`true`, the integer `1`, or the strings `true`/`1`/`yes`/`on` enable; anything else, including other numbers, lists and dicts, disables, with a warning) and the write gate requires exactly `True`. A quoted `"false"` or a `${VAR}` expanding to `"no"` previously enabled the write by being a non-empty string.
 - Remove the `/p/<profile>/…` webhook route and never set `source.profile` from a request. The URL segment was unvalidated and, under multiplexing, chose which profile's home, secrets and memory a signed delivery ran under after only the receiving profile's secret and allowlist were checked. Profile routing is Hermes' job (`gateway.profile_routes`). The journal keeps its `profile` column for compatibility but no longer writes it.
 - A revoked or expired refresh token recovers through the client-credentials grant when a client ID/secret is configured, and persists the switch, instead of failing every call until `oauth.json` is deleted by hand. If the app has client credentials disabled, the error says so and how to recover.
 - Credentials follow one precedence: the profile's `LINEAR_AGENT_*` value wins over a top-level `linear_agent.client_id`/`client_secret` in YAML, as it already did for `access_token` and `webhook_secret`, so a rotated `.env` secret always takes effect.

@@ -24,6 +24,16 @@ def test_policy_strings_are_coerced_not_truthy():
     assert policy["create_issues"] is True
 
 
+@pytest.mark.parametrize("value", [2, -1, 0, 1.0, ["x"], {"a": 1}, "enabled", None])
+def test_only_true_one_or_a_truthy_string_enables_a_write(value):
+    assert _merge_policy({"create_comments": value})["create_comments"] is False
+
+
+@pytest.mark.parametrize("value", [True, 1, "true", "1", "YES", " on "])
+def test_true_one_and_truthy_strings_enable_a_write(value):
+    assert _merge_policy({"create_comments": value})["create_comments"] is True
+
+
 def test_unknown_policy_keys_are_not_carried_into_the_policy():
     assert "create_comment" not in _merge_policy({"create_comment": True})
 
