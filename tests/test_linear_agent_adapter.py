@@ -2027,6 +2027,50 @@ async def test_reply_in_source_thread_is_mirrored_to_resolved_root_by_adapter():
 
 
 @pytest.mark.asyncio
+async def test_top_level_mention_is_not_mirrored_into_its_own_thread():
+    """A mention that is itself a thread root hosts the session, and Linear
+    already posts the response into that thread; mirroring would duplicate it."""
+
+    class TopLevelMentionClient(_FakeLinearClient):
+        async def get_comment_thread_root_id(self, comment_id):
+            self.calls.append(("resolve-thread-root", comment_id))
+            return comment_id
+
+        async def create_comment(self, issue_id, body, *, parent_id=None, mutation_policy=None):
+            self.calls.append(("comment", issue_id, parent_id, body))
+            return {"id": "duplicate"}
+
+    client = TopLevelMentionClient()
+    adapter = _make_adapter(
+        client=client,
+        extra={
+            "reply_in_source_thread": True,
+            "ack_on_created": False,
+            "auto_start_on_delegation": False,
+            "mutation_policy": {"create_comments": True},
+        },
+    )
+
+    async def capture(_event):
+        return None
+
+    adapter.handle_message = capture
+    payload = _created_payload(event_id="evt-top-level-1")
+    payload["agentSession"]["sourceCommentId"] = "comment-root-mention"
+    raw = _body(payload)
+
+    _, status = await adapter.handle_webhook(_headers(raw, "secret", delivery_id="evt-top-level-1"), raw)
+    assert status == 200
+    result = await adapter.send("session-1", "Final answer")
+
+    assert result.success is True
+    assert client.calls == [
+        ("resolve-thread-root", "comment-root-mention"),
+        ("response", "session-1", "Final answer"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_source_mirror_retry_does_not_duplicate_canonical_response():
     class FlakyMirrorClient(_FakeLinearClient):
         def __init__(self):
