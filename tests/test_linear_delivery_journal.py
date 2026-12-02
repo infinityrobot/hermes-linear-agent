@@ -191,3 +191,40 @@ async def test_a_receipt_refused_on_replay_is_finalized_not_retried(tmp_path, mo
     assert journal.pending() == []
     with sqlite3.connect(journal.path) as db:
         assert db.execute("SELECT state FROM deliveries WHERE id='bad:1'").fetchone() == ("rejected",)
+
+
+def _state(journal, identity):
+    with sqlite3.connect(journal.path) as db:
+        return db.execute("SELECT state FROM deliveries WHERE id=?", (identity,)).fetchone()[0]
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_ignored_on_replay_is_finalized(tmp_path, monkeypatch):
+    dispatched = []
+    adapter = _replay_adapter(tmp_path, monkeypatch, dispatched)
+    adapter._allow_all_users = False  # the allowlist was tightened before the restart
+    raw, headers = signed(_PROMPT)
+    journal = adapter._get_delivery_journal()
+    assert journal.accept("ignored:1", raw, headers)
+
+    await adapter._run_deferred_delivery("ignored:1", headers, raw)
+
+    assert dispatched == []
+    assert journal.pending() == []
+    assert _state(journal, "ignored:1") == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_is_kept_when_the_webhook_secret_is_missing_at_restart(tmp_path, monkeypatch):
+    dispatched = []
+    adapter = _replay_adapter(tmp_path, monkeypatch, dispatched)
+    raw, headers = signed(_PROMPT)
+    journal = adapter._get_delivery_journal()
+    assert journal.accept("config:1", raw, headers)
+    adapter._webhook_secret = ""  # the profile restarted without its secret
+
+    await adapter._run_deferred_delivery("config:1", headers, raw)
+
+    assert dispatched == []
+    assert _state(journal, "config:1") == "preparing"
+    assert [identity for identity, _body, _headers in journal.pending()] == ["config:1"]

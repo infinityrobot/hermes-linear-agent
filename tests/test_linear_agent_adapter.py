@@ -1086,7 +1086,10 @@ async def test_stop_from_another_human_interrupts_actual_dispatch_key():
     started = asyncio.Event()
     release = asyncio.Event()
 
+    seen = []
+
     async def blocking_handler(event):
+        seen.append(event)
         started.set()
         await release.wait()
 
@@ -1097,7 +1100,7 @@ async def test_stop_from_another_human_interrupts_actual_dispatch_key():
     context = extract_context(created, headers)
     running = asyncio.create_task(adapter._dispatch_linear_message(context, "Run", created))
     await asyncio.wait_for(started.wait(), 1)
-    actual_key = next(iter(adapter._agent_session_dispatch_keys["session-1"]))
+    actual_key = adapter._source_session_key(seen[0].source)
     adapter._active_sessions[actual_key] = asyncio.Event()
 
     stopped = _stop_prompted_payload()
@@ -2655,7 +2658,8 @@ async def test_a_transient_mirror_failure_retries_only_the_mirror():
         async def create_comment(self, issue_id, body, *, parent_id=None, mutation_policy=None):
             self.mirror_attempts += 1
             if self.mirror_attempts == 1:
-                raise ConnectionError("Connection reset by peer")
+                # Refused: the request never reached Linear, so a retry is safe.
+                raise ConnectionRefusedError("Connection refused")
             return {"id": "mirrored-1"}
 
     client = FlakyMirrorClient()
@@ -2733,8 +2737,6 @@ async def test_connect_fails_cleanly_when_the_port_is_taken(monkeypatch):
 async def test_stop_from_another_human_after_admission_interrupts_the_running_turn():
     """Hermes' handle_message returns once the turn is admitted and runs it in the
     background, so the dispatch key must outlive handle_message."""
-    from gateway.platforms.base import ProcessingOutcome
-
     from hermes_linear_agent.webhook import extract_context
 
     client = _FakeLinearClient()
@@ -2763,5 +2765,56 @@ async def test_stop_from_another_human_after_admission_interrupts_the_running_tu
     assert status == 200 and reply["status"] == "stopped"
     assert adapter._active_sessions[running_key].is_set()
 
-    await adapter.on_processing_complete(admitted[0], ProcessingOutcome.CANCELLED)
-    assert "session-1" not in adapter._agent_session_dispatch_keys
+
+@pytest.mark.asyncio
+async def test_stop_matches_the_session_id_segment_not_a_substring():
+    client = _FakeLinearClient()
+    adapter = _make_adapter(client=client)
+    other = "agent:main:linear_agent:thread:session-10:thread"
+    adapter._active_sessions[other] = asyncio.Event()
+
+    stopped = _stop_prompted_payload()  # agent session "session-1"
+    stopped_raw = _body(stopped)
+    reply, status = await adapter.handle_webhook(_headers(stopped_raw, "secret", delivery_id="evt-stop-1"), stopped_raw)
+
+    assert status == 200 and reply["status"] == "stopped"
+    assert not adapter._active_sessions[other].is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_write_is_not_retried_because_it_may_have_landed():
+    """Linear may have stored the activity before the response timed out."""
+
+    class LandsThenTimesOutClient(_FakeLinearClient):
+        async def create_response(self, agent_session_id, body, **kwargs):
+            await super().create_response(agent_session_id, body, **kwargs)
+            raise TimeoutError()
+
+    client = LandsThenTimesOutClient()
+    adapter = _make_adapter(client=client)
+
+    result = await adapter._send_with_retry("session-1", "Final answer", max_retries=2, base_delay=0)
+
+    assert not result.success
+    assert "timed out" in (result.error or "")
+    assert len([call for call in client.calls if call[0] == "response"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_mirror_dropped_mid_request_is_not_retried():
+    class DroppedMirrorClient(_FakeLinearClient):
+        async def create_comment(self, issue_id, body, *, parent_id=None, mutation_policy=None):
+            self.calls.append(("comment", issue_id, parent_id))
+            raise ConnectionResetError("Connection reset by peer")
+
+    client = DroppedMirrorClient()
+    adapter = _make_adapter(
+        client=client, extra={"reply_in_source_thread": True, "mutation_policy": {"create_comments": True}}
+    )
+    adapter._source_thread_routes["session-1"] = ("issue-1", "root-1")
+
+    result = await adapter._send_with_retry("session-1", "Final answer", max_retries=2, base_delay=0)
+
+    assert not result.success
+    assert len([call for call in client.calls if call[0] == "comment"]) == 1
+    assert len([call for call in client.calls if call[0] == "response"]) == 1

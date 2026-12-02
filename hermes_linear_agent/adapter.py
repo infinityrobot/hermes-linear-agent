@@ -11,11 +11,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 try:
-    from aiohttp import ClientConnectionError, web
+    from aiohttp import ClientConnectorError, ServerDisconnectedError, ServerTimeoutError, web
 
     AIOHTTP_AVAILABLE = True
 except ImportError:  # pragma: no cover - dependency checked at registration
-    ClientConnectionError = ConnectionError  # type: ignore[assignment,misc]
+    ClientConnectorError = ConnectionRefusedError  # type: ignore[assignment,misc]
+    ServerDisconnectedError = ServerTimeoutError = TimeoutError  # type: ignore[assignment,misc]
     web = None  # type: ignore[assignment]
     AIOHTTP_AVAILABLE = False
 
@@ -24,7 +25,6 @@ from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
-    ProcessingOutcome,
     SendResult,
     resolve_proxy_url,
 )
@@ -297,9 +297,21 @@ def _merge_policy(value: Any) -> dict[str, bool]:
     return policy
 
 
-def _is_transient(exc: BaseException) -> bool:
-    """A network failure worth retrying; Hermes only matches class-like names in the message."""
-    return isinstance(exc, (ConnectionError, TimeoutError, ClientConnectionError))
+def _send_failure(exc: BaseException) -> tuple[str, bool]:
+    """Classify a failed Linear write as ``(error text, retryable)``.
+
+    Only a connection that was never established is safe to retry: nothing
+    reached Linear. A timeout or a dropped connection may have landed, so it
+    is reported as uncertain and never retried, and its text says "timed out"
+    so Hermes' own timeout rule also skips the plain-text re-send (an
+    ``asyncio.TimeoutError`` has an empty message Hermes could not classify).
+    """
+    if isinstance(exc, (ClientConnectorError, ConnectionRefusedError)):
+        return str(exc) or type(exc).__name__, True
+    if isinstance(exc, (TimeoutError, ServerTimeoutError, ServerDisconnectedError, ConnectionResetError)):
+        detail = str(exc) or type(exc).__name__
+        return f"Linear request timed out or the connection dropped; it may have been delivered ({detail})", False
+    return str(exc), False
 
 
 def _partial_delivery(content: str, **extra: Any) -> dict[str, Any]:
@@ -589,12 +601,6 @@ class LinearAgentAdapter(BasePlatformAdapter):
         self._source_thread_routes: dict[str, tuple[str, str]] = {}
         # Avoid repeating canonical activities after a partial mirror failure.
         self._response_progress: dict[tuple[str, str], dict[str, Any]] = {}
-        # A prompted stop may come from a different human than the one who
-        # started the turn; remember actual dispatch keys, not the stop author.
-        # Hermes session keys of turns dispatched for each Linear agent session,
-        # held until Hermes reports the turn finished (``on_processing_complete``):
-        # ``handle_message`` returns at admission, long before the turn ends.
-        self._agent_session_dispatch_keys: dict[str, set[str]] = {}
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not AIOHTTP_AVAILABLE:
@@ -794,15 +800,15 @@ class LinearAgentAdapter(BasePlatformAdapter):
                 progress["canonical_chunks"] = index + 1
                 progress["activity"] = activity
         except Exception as exc:  # noqa: BLE001 - adapter boundary returns SendResult
-            logger.warning("[linear_agent] Failed to create response activity: %s", exc)
-            retryable = _is_transient(exc)
+            logger.warning("[linear_agent] Failed to create response activity: %r", exc)
+            error, retryable = _send_failure(exc)
             if progress["canonical_chunks"]:
                 # Part of the response is already in the session: a plain-text
                 # re-send of the whole would duplicate it.
                 return SendResult(
-                    success=False, error=str(exc), raw_response=_partial_delivery(content), retryable=retryable
+                    success=False, error=error, raw_response=_partial_delivery(content), retryable=retryable
                 )
-            return SendResult(success=False, error=str(exc), retryable=retryable)
+            return SendResult(success=False, error=error, retryable=retryable)
 
         source_reply: dict[str, Any] | None = None
         source_route = self._source_thread_routes.get(agent_session_id)
@@ -831,12 +837,13 @@ class LinearAgentAdapter(BasePlatformAdapter):
                     agent_session_id,
                     exc,
                 )
+                error, retryable = _send_failure(exc)
                 return SendResult(
                     success=False,
                     message_id=str(activity.get("id") or ""),
-                    error=f"Agent response created, but source-thread mirror failed: {exc}",
+                    error=f"Agent response created, but source-thread mirror failed: {error}",
                     raw_response=_partial_delivery(content, agent_activity=activity),
-                    retryable=_is_transient(exc),
+                    retryable=retryable,
                 )
         self._response_progress.pop(progress_key, None)
         return SendResult(
@@ -1009,7 +1016,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
                     len(raw_body),
                 )
                 return {"error": "Invalid signature"}, 401
-        elif not self._allow_unsigned_webhooks:
+        elif self._missing_webhook_secret():
             # Fail closed: without a shared secret anyone who can reach this
             # port can inject webhooks. Require explicit opt-in to run unsigned.
             logger.warning(
@@ -1215,19 +1222,25 @@ class LinearAgentAdapter(BasePlatformAdapter):
             response, status = await self.handle_webhook(
                 headers, raw_body, accepted_receipt=True, receipt_identity=identity
             )
-            if status == 200 and response.get("status") not in {"error", "ignored"}:
+            outcome = response.get("status")
+            if status == 200 and outcome != "error":
+                # Processed, or deliberately ignored (another workspace, an
+                # unauthorized sender, the agent's own update, ...): a final
+                # decision either way, so it must not replay on every connect.
                 journal.complete(identity)
-            elif 400 <= status < 500:
-                # Refused for good (signature, payload, authorization): finalize
-                # it rather than retry it on every connect.
+            elif 400 <= status < 500 and not self._missing_webhook_secret():
+                # The delivery itself is bad (signature, payload, stale): finalize it.
                 journal.reject(identity)
                 logger.error(
                     "[linear_agent] Accepted delivery %s was refused on replay (HTTP %d: %s); marked rejected",
                     identity,
                     status,
-                    response.get("error") or response.get("status"),
+                    response.get("error") or outcome,
                 )
             else:
+                # Includes this profile's webhook secret being missing at
+                # restart: a configuration problem, not a bad delivery, so the
+                # receipt stays pending and replays once the secret is back.
                 logger.error(
                     "[linear_agent] Accepted delivery %s did not complete (HTTP %d, status %s); inspect journal",
                     identity,
@@ -1238,6 +1251,10 @@ class LinearAgentAdapter(BasePlatformAdapter):
             # Side effects may have landed; do not automatically replay a
             # 'working' delivery with an ambiguous outcome.
             logger.exception("[linear_agent] Accepted delivery %s has ambiguous outcome", identity)
+
+    def _missing_webhook_secret(self) -> bool:
+        """No secret and no explicit opt-in to unsigned deliveries: every webhook is refused."""
+        return not self._webhook_secret and not self._allow_unsigned_webhooks
 
     async def _prepare_source_thread_route(self, context: LinearWebhookContext) -> None:
         """Resolve and retain the renderable root for one deterministic mirror."""
@@ -1494,11 +1511,11 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # turn is active, which keeps stop idempotent.
         try:
             active = getattr(self, "_active_sessions", {})
-            # Every turn running for this Linear session, whoever started it:
-            # tracked dispatches, any active Hermes session keyed on this
-            # session id, and the stop author's own key.
-            dispatch_keys = set(self._agent_session_dispatch_keys.get(session_id, ()))
-            dispatch_keys.update(key for key in active if session_id in key)
+            # Every turn running for this Linear session, whoever started it.
+            # A stop may come from a different person than the turn's author,
+            # so the stop author's own key alone can miss it; Hermes keys each
+            # turn ``...:<chat_id>:...``, and the chat id is the agent session id.
+            dispatch_keys = {key for key in active if session_id in key.split(":")}
             dispatch_keys.add(self._session_key_for(context))
             logger.info(
                 "[linear_agent] Stop signal for session %s (active keys: %d)",
@@ -1550,40 +1567,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # platform-toolset resolution (plugin platforms default to their own
         # registered toolset), not through the event object.
         bind_session(str(source.chat_id or ""), self)
-        dispatch_key = self._source_session_key(source)
-        self._track_dispatch(context.agent_session_id, dispatch_key)
-        try:
-            await self.handle_message(event)
-        except BaseException:
-            # Never admitted, so no turn will report completion.
-            self._untrack_dispatch(context.agent_session_id, dispatch_key)
-            raise
-
-    _MAX_TRACKED_SESSIONS = 512
-
-    def _track_dispatch(self, agent_session_id: str, session_key: str) -> None:
-        keys = self._agent_session_dispatch_keys.setdefault(agent_session_id, set())
-        keys.add(session_key)
-        while len(self._agent_session_dispatch_keys) > self._MAX_TRACKED_SESSIONS:
-            # Oldest first. A lingering key is harmless: interrupting an idle
-            # session is a no-op.
-            self._agent_session_dispatch_keys.pop(next(iter(self._agent_session_dispatch_keys)))
-
-    def _untrack_dispatch(self, agent_session_id: str, session_key: str) -> None:
-        keys = self._agent_session_dispatch_keys.get(agent_session_id)
-        if keys is None:
-            return
-        keys.discard(session_key)
-        if not keys:
-            self._agent_session_dispatch_keys.pop(agent_session_id, None)
-
-    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Forget a turn's session key once Hermes has finished it."""
-        source = getattr(event, "source", None)
-        agent_session_id = str(getattr(source, "chat_id", "") or "")
-        if source is not None and agent_session_id:
-            self._untrack_dispatch(agent_session_id, self._source_session_key(source))
-        await super().on_processing_complete(event, outcome)
+        await self.handle_message(event)
 
 
 # Issue IDs (UUIDs) and identifiers (e.g. "ENG-123") only — anything else is
