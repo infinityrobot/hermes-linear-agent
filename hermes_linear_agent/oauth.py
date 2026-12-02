@@ -35,6 +35,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
+from .env import scoped_env
+
 try:
     import aiohttp
 
@@ -778,11 +780,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", help="Hermes profile name; writes ~/.hermes/profiles/<profile>/.env")
     parser.add_argument("--env-path", type=Path, help="Explicit .env path to update")
     parser.add_argument("--auth-path", type=Path, help="Explicit auth.json path to update")
-    parser.add_argument("--client-id", default=os.getenv("LINEAR_AGENT_CLIENT_ID", ""))
-    parser.add_argument("--client-secret", default=os.getenv("LINEAR_AGENT_CLIENT_SECRET", ""))
-    parser.add_argument("--redirect-uri", default=os.getenv("LINEAR_AGENT_REDIRECT_URI", ""))
-    parser.add_argument("--scope", default=os.getenv("LINEAR_AGENT_OAUTH_SCOPES", ""))
-    parser.add_argument("--actor", default=os.getenv("LINEAR_AGENT_OAUTH_ACTOR", ""))
+    parser.add_argument("--client-id")
+    parser.add_argument("--client-secret")
+    parser.add_argument("--redirect-uri")
+    parser.add_argument("--scope")
+    parser.add_argument("--actor")
     parser.add_argument("--prompt-consent", action="store_true")
     parser.add_argument(
         "--client-credentials",
@@ -795,11 +797,26 @@ def main(argv: list[str] | None = None) -> int:
     env_path = args.env_path or _env_path_for_profile(args.profile)
     auth_path = args.auth_path or _auth_path_for_env_path(env_path)
     env_values = read_env_file(env_path)
-    client_id = args.client_id or env_values.get("LINEAR_AGENT_CLIENT_ID", "")
-    client_secret = args.client_secret or env_values.get("LINEAR_AGENT_CLIENT_SECRET", "")
-    scope = args.scope or env_values.get("LINEAR_AGENT_OAUTH_SCOPES", DEFAULT_SCOPES)
-    redirect_uri = args.redirect_uri or env_values.get("LINEAR_AGENT_REDIRECT_URI", DEFAULT_REDIRECT_URI)
-    actor = args.actor or env_values.get("LINEAR_AGENT_OAUTH_ACTOR", DEFAULT_ACTOR)
+    # Precedence: an explicit flag, then the targeted profile's .env when a
+    # profile or .env was named, then the shell. A shell exporting another
+    # profile's LINEAR_AGENT_* must not mint a token for the wrong app into the
+    # targeted profile's state. Without a named target, the shell still wins.
+    file_first = bool(args.profile or args.env_path)
+
+    def _setting(flag_value: str | None, name: str, default: str = "") -> str:
+        if flag_value:
+            return flag_value
+        sources = (env_values.get(name, ""), scoped_env(name))
+        for value in sources if file_first else reversed(sources):
+            if value:
+                return value
+        return default
+
+    client_id = _setting(args.client_id, "LINEAR_AGENT_CLIENT_ID")
+    client_secret = _setting(args.client_secret, "LINEAR_AGENT_CLIENT_SECRET")
+    scope = _setting(args.scope, "LINEAR_AGENT_OAUTH_SCOPES", DEFAULT_SCOPES)
+    redirect_uri = _setting(args.redirect_uri, "LINEAR_AGENT_REDIRECT_URI", DEFAULT_REDIRECT_URI)
+    actor = _setting(args.actor, "LINEAR_AGENT_OAUTH_ACTOR", DEFAULT_ACTOR)
     if not client_id or not client_secret:
         parser.error(
             "--client-id and --client-secret are required, or set "

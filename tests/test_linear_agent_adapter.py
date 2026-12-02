@@ -596,6 +596,27 @@ def test_oauth_cli_reads_client_credentials_from_profile_env(tmp_path, monkeypat
     assert captured["scope"] == "read,write,admin"
 
 
+def test_oauth_cli_prefers_the_targeted_profile_env_over_the_shell(tmp_path, monkeypatch):
+    env_path = tmp_path / ".env"
+    update_env_file(env_path, {"LINEAR_AGENT_CLIENT_ID": "profile-id", "LINEAR_AGENT_CLIENT_SECRET": "profile-secret"})
+    captured = {}
+
+    def fake_issue_client_credentials_token(**kwargs):
+        captured.update(kwargs)
+        return {"env_path": str(env_path), "auth_path": str(kwargs["auth_path"]), "expires_at": 1, "scope": "read"}
+
+    # The shell exports a different profile's app credentials.
+    monkeypatch.setenv("LINEAR_AGENT_CLIENT_ID", "shell-id")
+    monkeypatch.setenv("LINEAR_AGENT_CLIENT_SECRET", "shell-secret")
+    monkeypatch.setattr(linear_oauth, "issue_client_credentials_token", fake_issue_client_credentials_token)
+
+    assert linear_oauth.main(["--env-path", str(env_path), "--client-credentials"]) == 0
+    assert (captured["client_id"], captured["client_secret"]) == ("profile-id", "profile-secret")
+
+    assert linear_oauth.main(["--env-path", str(env_path), "--client-credentials", "--client-id", "flag-id"]) == 0
+    assert captured["client_id"] == "flag-id"
+
+
 @pytest.mark.asyncio
 async def test_oauth_manager_refreshes_and_persists_rotated_tokens(monkeypatch):
     persisted = []
