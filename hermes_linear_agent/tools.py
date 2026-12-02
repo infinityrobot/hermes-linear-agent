@@ -54,7 +54,9 @@ def _own_session_id(kwargs: Mapping[str, Any], tool: str) -> tuple[str, str | No
     """
     current = current_linear_session_id()
     requested = str(_first(kwargs, "agent_session_id", "session_id", "id") or "").strip()
-    if not current:
+    # Issue-update turns run in a synthetic ``update:<issue>`` session that
+    # Linear knows nothing about; there is no agent session to update.
+    if not current or current.startswith("update:"):
         return "", f"❌ {tool}: only available inside a Linear agent session"
     if requested and requested != current:
         return "", f"❌ {tool}: can only update this turn's own Linear session ({current}), not {requested}"
@@ -2013,11 +2015,11 @@ _TOOLS: list[tuple[Callable[..., Any], dict[str, Any], str]] = [
         _schema(
             "linear_agent_set_session_links",
             "Attach external links (e.g. a GitHub PR, doc, or dashboard) to the current Linear agent session. "
-            "They render on the session and mark it as active. Use the Session ID from your prompt.",
+            "They render on the session and mark it as active.",
             {
                 "agent_session_id": {
                     "type": "string",
-                    "description": "The agent session ID (shown in your session prompt)",
+                    "description": "Optional: defaults to the current session, the only one these links can be set on.",
                 },
                 "links": {
                     "type": "array",
@@ -2025,7 +2027,7 @@ _TOOLS: list[tuple[Callable[..., Any], dict[str, Any], str]] = [
                     "items": {"type": ["object", "string"]},
                 },
             },
-            ["agent_session_id", "links"],
+            ["links"],
         ),
         "🔗",
     ),
@@ -2038,11 +2040,11 @@ _TOOLS: list[tuple[Callable[..., Any], dict[str, Any], str]] = [
             "in Linear. The plan REPLACES the previous plan IN FULL on every call, "
             "so always send EVERY step with its current status — do not send only "
             "changed steps. Mirror your internal todo list here as steps start and "
-            "finish. Use the Session ID from your prompt.",
+            "finish.",
             {
                 "agent_session_id": {
                     "type": "string",
-                    "description": "The agent session ID (shown in your session prompt). Also accepts session_id or id.",
+                    "description": "Optional: defaults to the current session, the only one whose plan can be updated.",
                 },
                 "plan": {
                     "type": "array",
@@ -2054,7 +2056,7 @@ _TOOLS: list[tuple[Callable[..., Any], dict[str, Any], str]] = [
                     "items": {"type": ["object", "string"]},
                 },
             },
-            ["agent_session_id", "plan"],
+            ["plan"],
         ),
         "🗺️",
     ),
