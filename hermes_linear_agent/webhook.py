@@ -155,9 +155,12 @@ def verify_linear_signature(
     body: bytes,
     secret: str,
     *,
-    tolerance_seconds: int = 60,
+    tolerance_seconds: int | None = 60,
 ) -> bool:
     """Validate a Linear-style HMAC-SHA256 webhook signature.
+
+    ``tolerance_seconds=None`` skips the header freshness window: only for
+    replaying a receipt that was verified fresh when it was accepted.
 
     Fails closed: with no secret there is nothing to verify against, so the
     signature is treated as invalid. Callers that intentionally accept
@@ -183,7 +186,7 @@ def verify_linear_signature(
         # keep the original header string for providers that include it in the
         # signed payload.
         ts_seconds = ts / 1000 if ts > 10_000_000_000 else ts
-        if abs(time.time() - ts_seconds) > tolerance_seconds:
+        if tolerance_seconds is not None and abs(time.time() - ts_seconds) > tolerance_seconds:
             return False
 
     webhook_id = _header(headers, *WEBHOOK_ID_HEADERS)
