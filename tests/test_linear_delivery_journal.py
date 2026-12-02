@@ -77,7 +77,7 @@ async def test_deferred_delivery_is_durable_before_reply_and_resolves_source_off
 
 def test_receipts_survive_restart_but_ambiguous_work_is_quarantined(tmp_path):
     first = DeliveryJournal(tmp_path / "journal.sqlite3")
-    assert first.accept("work:1", b"{}", {"Authorization": "never persist this", "Linear-Signature": "sig"}, None)
+    assert first.accept("work:1", b"{}", {"Authorization": "never persist this", "Linear-Signature": "sig"})
     second = DeliveryJournal(tmp_path / "journal.sqlite3")
     pending = second.pending()
     assert len(pending) == 1
@@ -86,11 +86,11 @@ def test_receipts_survive_restart_but_ambiguous_work_is_quarantined(tmp_path):
     assert len(second.pending()) == 1  # preparation has not reached a write boundary
     second.begin_effects("work:1")
     assert second.pending() == []  # an ambiguous external write must not replay
-    assert not second.accept("work:1", b"{}", {}, None)
+    assert not second.accept("work:1", b"{}", {})
     with pytest.raises(ValueError):
-        second.accept("work:1", b"different", {}, None)
+        second.accept("work:1", b"different", {})
     second.complete("work:1")
-    assert not DeliveryJournal(tmp_path / "journal.sqlite3").accept("work:1", b"{}", {}, None)
+    assert not DeliveryJournal(tmp_path / "journal.sqlite3").accept("work:1", b"{}", {})
 
 
 @pytest.mark.asyncio
@@ -101,14 +101,14 @@ async def test_failed_dispatch_does_not_mark_accepted_delivery_complete(tmp_path
         client=cast(LinearGraphQLClient, SlowClient()),
     )
     journal = adapter._get_delivery_journal()
-    assert journal.accept("work:failure", b"{}", {}, None)
+    assert journal.accept("work:failure", b"{}", {})
 
     async def failed_dispatch(*args, **kwargs):
         journal.begin_effects("work:failure")
         return {"status": "error"}, 200
 
     adapter.handle_webhook = failed_dispatch
-    await adapter._run_deferred_delivery("work:failure", {}, b"{}", None)
+    await adapter._run_deferred_delivery("work:failure", {}, b"{}")
     with sqlite3.connect(journal.path) as db:
         assert db.execute("SELECT state FROM deliveries WHERE id='work:failure'").fetchone() == ("working",)
 
@@ -121,8 +121,8 @@ def test_receipts_keep_every_header_the_verifier_reads(tmp_path):
         "X-Linear-Delivery": "d2",
         "Authorization": "never persist this",
     }
-    assert journal.accept("alias:1", b"{}", headers, None)
-    ((_identity, _body, stored, _profile),) = journal.pending()
+    assert journal.accept("alias:1", b"{}", headers)
+    ((_identity, _body, stored),) = journal.pending()
     assert stored == {"X-Linear-Signature": "sig", "X-Linear-Timestamp": "1700000000000", "X-Linear-Delivery": "d2"}
 
 
@@ -165,12 +165,12 @@ async def test_a_receipt_replayed_after_the_freshness_window_still_verifies(tmp_
     accepted_at_ms = int(time.time() * 1000)
     headers["Linear-Timestamp"] = str(accepted_at_ms)
     journal = adapter._get_delivery_journal()
-    assert journal.accept("late:1", raw, headers, None)
+    assert journal.accept("late:1", raw, headers)
 
     # The gateway restarts ten minutes later and replays the receipt.
     real_time = time.time
     monkeypatch.setattr(time, "time", lambda: real_time() + 600)
-    await adapter._run_deferred_delivery("late:1", headers, raw, None)
+    await adapter._run_deferred_delivery("late:1", headers, raw)
 
     assert len(dispatched) == 1
     assert journal.pending() == []
@@ -183,9 +183,9 @@ async def test_a_receipt_refused_on_replay_is_finalized_not_retried(tmp_path, mo
     raw, headers = signed(_PROMPT)
     headers["Linear-Signature"] = "0" * 64  # no longer verifies (for example a rotated secret)
     journal = adapter._get_delivery_journal()
-    assert journal.accept("bad:1", raw, headers, None)
+    assert journal.accept("bad:1", raw, headers)
 
-    await adapter._run_deferred_delivery("bad:1", headers, raw, None)
+    await adapter._run_deferred_delivery("bad:1", headers, raw)
 
     assert dispatched == []
     assert journal.pending() == []

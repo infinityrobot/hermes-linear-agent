@@ -31,7 +31,7 @@ from hermes_linear_agent.oauth import (
     remove_env_keys,
     update_env_file,
 )
-from hermes_linear_agent.registry import set_active_adapter
+from hermes_linear_agent.registry import register_adapter
 from hermes_linear_agent.webhook import verify_linear_signature
 
 
@@ -320,7 +320,7 @@ def test_plugin_registration_works():
 def test_linear_agent_mutation_tools_dispatch_positional_dicts():
     linear_agent_tools.register_tools_with_context(_PluginContext())
     adapter = _ActiveMutationAdapter()
-    set_active_adapter(adapter)  # type: ignore[arg-type]
+    register_adapter(adapter)  # type: ignore[arg-type]
     try:
         for name in (
             "linear_agent_update_issue",
@@ -359,7 +359,7 @@ def test_linear_agent_mutation_tools_dispatch_positional_dicts():
             {"input": {"projectId": "proj-1", "body": "On track", "health": "onTrack"}},
         )
     finally:
-        set_active_adapter(None)
+        register_adapter(None)
 
     assert "✅ Updated PLAT-18557" in update_result
     assert "✅ Comment added to PLAT-18557" in comment_result

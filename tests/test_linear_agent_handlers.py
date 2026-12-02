@@ -8,7 +8,7 @@ import pytest
 
 from hermes_linear_agent.adapter import LinearAgentAdapter
 from hermes_linear_agent.client import LinearApiError, LinearGraphQLClient
-from hermes_linear_agent.registry import set_active_adapter
+from hermes_linear_agent.registry import register_adapter
 
 
 class _FakeSaveClient(LinearGraphQLClient):
@@ -71,7 +71,7 @@ def _make_adapter_with_fake(client=None):
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = client if client is not None else _FakeSaveClient()
     adapter._mutation_policy = None
-    set_active_adapter(adapter)
+    register_adapter(adapter)
     return adapter
 
 
@@ -367,7 +367,7 @@ def _adapter_with_state_client():
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = _FakeStateResolvingClient()
     adapter._mutation_policy = None
-    set_active_adapter(adapter)
+    register_adapter(adapter)
     return adapter
 
 
@@ -452,7 +452,7 @@ async def test_set_session_links_normalizes_and_sends(monkeypatch):
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = _FakeLinksClient()
     adapter._mutation_policy = None
-    set_active_adapter(adapter)
+    register_adapter(adapter)
 
     _linear_turn(monkeypatch, "session-1")
     result = await t.linear_agent_set_session_links(
@@ -510,7 +510,7 @@ def _adapter_with_plan_client():
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = _FakePlanClient()
     adapter._mutation_policy = None
-    set_active_adapter(adapter)
+    register_adapter(adapter)
     return adapter
 
 
@@ -721,7 +721,7 @@ async def test_save_status_update_routes_initiative_updates():
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = _FakeStatusClient()
     adapter._mutation_policy = None
-    set_active_adapter(adapter)
+    register_adapter(adapter)
     client = adapter._client
 
     r1 = await t.linear_agent_save_status_update(
@@ -861,7 +861,7 @@ def _adapter_with_ref_client(app_user_id="user-agent"):
     adapter._client = _FakeRefClient()
     adapter._mutation_policy = None
     adapter._app_user_id = app_user_id
-    set_active_adapter(adapter)
+    register_adapter(adapter)
     return adapter
 
 
@@ -918,7 +918,7 @@ def _adapter_with_delegation_client(*, assignee=None, mutate_assignee=False):
     adapter._client = _FakeDelegationClient(assignee=assignee, mutate_assignee=mutate_assignee)
     adapter._mutation_policy = None
     adapter._app_user_id = "user-agent"
-    set_active_adapter(adapter)
+    register_adapter(adapter)
     return adapter
 
 
@@ -1279,7 +1279,7 @@ async def test_comment_update_and_reply():
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = _FakeCommentClient()
     adapter._mutation_policy = None
-    set_active_adapter(adapter)
+    register_adapter(adapter)
     client = adapter._client
 
     # Edit an existing comment.
@@ -1317,7 +1317,7 @@ async def test_delete_status_update_routes_initiative_vs_project():
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = _FakeDeleteClient()
     adapter._mutation_policy = None
-    set_active_adapter(adapter)
+    register_adapter(adapter)
     client = adapter._client
 
     await t.linear_agent_delete_status_update(id="su-1")
@@ -1554,7 +1554,7 @@ async def test_project_comment_is_not_blocked_by_hermes_context_kwargs():
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = _CommentClient()
     adapter._mutation_policy = {"create_comments": True}
-    set_active_adapter(adapter)
+    register_adapter(adapter)
 
     result = await t.linear_agent_create_comment({"project_id": "P1", "body": "hi"}, **_HERMES_CONTEXT)
 

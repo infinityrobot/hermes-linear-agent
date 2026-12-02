@@ -18,6 +18,11 @@ purpose so an unscoped read can't borrow another profile's credentials, so the
 fallback is refused when the task is bound to a different profile's home:
 that is a scope that went missing, and it resolves to empty instead.
 Behavior outside multiplexing is unchanged.
+
+Hermes has a similar helper in ``gateway.platforms._shared``; it is not used
+because this repository imports no underscore-prefixed Hermes modules
+(AGENTS.md), and it would not refuse the launch-env fallback for a task bound
+to another profile.
 """
 
 from __future__ import annotations

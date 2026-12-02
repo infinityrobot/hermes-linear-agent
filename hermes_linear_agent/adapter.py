@@ -103,11 +103,6 @@ _DEDUP_TTL_SECONDS = 3600
 MAX_MESSAGE_LENGTH = 40_000
 
 
-def _str_env(name: str) -> str:
-    """Read a ``LINEAR_AGENT_*`` setting for the active Hermes profile (see ``env.scoped_env``)."""
-    return scoped_env(name)
-
-
 _TRUTHY_STRINGS = frozenset({"1", "true", "yes", "on"})
 
 
@@ -126,7 +121,7 @@ def _boolish(value: Any, default: bool = False) -> bool:
 
 
 def _first_secret(extra: dict[str, Any], key: str, env_name: str) -> str:
-    return str(extra.get(key) or _str_env(env_name) or "").strip()
+    return str(extra.get(key) or scoped_env(env_name) or "").strip()
 
 
 def _bool_opt(extra: dict[str, Any], key: str, env_name: str, default: bool) -> bool:
@@ -138,7 +133,7 @@ def _bool_opt(extra: dict[str, Any], key: str, env_name: str, default: bool) -> 
     """
     value = extra.get(key)
     if value is None:
-        value = _str_env(env_name) or None
+        value = scoped_env(env_name) or None
     return _boolish(value, default)
 
 
@@ -168,7 +163,7 @@ def _legacy_auth_path() -> Path:
 
 
 def _auth_path(extra: dict[str, Any]) -> Path:
-    return Path(str(extra.get("auth_path") or _str_env("LINEAR_AGENT_AUTH_PATH") or _default_auth_path()))
+    return Path(str(extra.get("auth_path") or scoped_env("LINEAR_AGENT_AUTH_PATH") or _default_auth_path()))
 
 
 def _cached_auth_token(extra: dict[str, Any]) -> dict[str, Any]:
@@ -179,7 +174,7 @@ def _cached_auth_token(extra: dict[str, Any]) -> dict[str, Any]:
     # Linear token under providers.linear_agent in Hermes' shared auth.json.
     # Read it only when no explicit plugin state path was configured; all new
     # writes go to the plugin-owned path above.
-    if not extra.get("auth_path") and not _str_env("LINEAR_AGENT_AUTH_PATH"):
+    if not extra.get("auth_path") and not scoped_env("LINEAR_AGENT_AUTH_PATH"):
         return read_auth_token(_legacy_auth_path())
     return {}
 
@@ -209,16 +204,22 @@ def _build_oauth_manager(extra: dict[str, Any], access_token: str) -> LinearOAut
     if not (client_id and client_secret):
         return None
     expires_at = _floatish(
-        extra.get("token_expires_at") or _str_env("LINEAR_AGENT_TOKEN_EXPIRES_AT") or auth_state.get("expires_at")
+        extra.get("token_expires_at") or scoped_env("LINEAR_AGENT_TOKEN_EXPIRES_AT") or auth_state.get("expires_at")
     )
     token_url = str(
-        extra.get("token_url") or _str_env("LINEAR_AGENT_TOKEN_URL") or auth_state.get("token_url") or LINEAR_TOKEN_URL
+        extra.get("token_url")
+        or scoped_env("LINEAR_AGENT_TOKEN_URL")
+        or auth_state.get("token_url")
+        or LINEAR_TOKEN_URL
     )
 
     # A scope change can invalidate app-actor tokens on another host. Preserve
     # the stored scope during migration unless the operator explicitly changes it.
     oauth_scopes = str(
-        extra.get("oauth_scopes") or _str_env("LINEAR_AGENT_OAUTH_SCOPES") or auth_state.get("scope") or DEFAULT_SCOPES
+        extra.get("oauth_scopes")
+        or scoped_env("LINEAR_AGENT_OAUTH_SCOPES")
+        or auth_state.get("scope")
+        or DEFAULT_SCOPES
     ).replace(" ", ",")
     grant_type = str(auth_state.get("grant_type") or ("refresh_token" if refresh_token else "client_credentials"))
     persist_tokens = _bool_opt(extra, "persist_tokens", "LINEAR_AGENT_PERSIST_TOKENS", True)
@@ -263,7 +264,14 @@ def _list_value(value: Any) -> list[str]:
     return []
 
 
-def _merge_policy(value: Any) -> dict[str, Any]:
+def _merge_policy(value: Any) -> dict[str, bool]:
+    """The effective mutation policy: every known key as a real boolean.
+
+    Values are coerced, not copied, so a quoted ``"false"`` or a ``${VAR}``
+    that expands to ``"no"`` disables the write instead of enabling it by
+    being a non-empty string. Only the truthy spellings Hermes accepts
+    (``true``/``1``/``yes``/``on``) enable one.
+    """
     policy = dict(DEFAULT_MUTATION_POLICY)
     if isinstance(value, dict):
         unknown = set(value) - set(DEFAULT_MUTATION_POLICY)
@@ -274,7 +282,18 @@ def _merge_policy(value: Any) -> dict[str, Any]:
                 "[linear_agent] Unknown mutation_policy keys ignored: %s",
                 ", ".join(sorted(unknown)),
             )
-        policy.update(value)
+        for key in DEFAULT_MUTATION_POLICY:
+            if key not in value:
+                continue
+            raw = value[key]
+            if not isinstance(raw, bool):
+                logger.warning(
+                    "[linear_agent] mutation_policy.%s is %r, not a boolean; treating it as %s",
+                    key,
+                    raw,
+                    _boolish(raw, False),
+                )
+            policy[key] = _boolish(raw, False)
     return policy
 
 
@@ -338,17 +357,13 @@ def validate_config(config: PlatformConfig) -> bool:
         config.token
         or extra.get("access_token")
         or _cached_access_token(extra)
-        or _str_env("LINEAR_AGENT_ACCESS_TOKEN")
+        or scoped_env("LINEAR_AGENT_ACCESS_TOKEN")
     )
     return bool(str(token or "").strip() or _oauth_token_config(extra))
 
 
-def is_connected(config: PlatformConfig) -> bool:
-    return validate_config(config)
-
-
 def _env_enablement() -> dict[str, Any] | None:
-    token = _str_env("LINEAR_AGENT_ACCESS_TOKEN")
+    token = scoped_env("LINEAR_AGENT_ACCESS_TOKEN")
     seed: dict[str, Any] = {}
     cached_token = _cached_access_token({})
     if cached_token:
@@ -370,14 +385,20 @@ def _env_enablement() -> dict[str, Any] | None:
         ("LINEAR_AGENT_ALLOWED_TEAMS", "allowed_teams"),
         ("LINEAR_AGENT_ALLOW_ALL_USERS", "allow_all_users"),
     ):
-        value = _str_env(env_name)
+        value = scoped_env(env_name)
         if value:
             seed[key] = value
     return seed or None
 
 
 def _apply_yaml_config(yaml_cfg: dict, platform_cfg: dict) -> dict[str, Any] | None:
-    """Bridge `linear_agent:` config into PlatformConfig.extra."""
+    """Bridge `linear_agent:` config into PlatformConfig.extra.
+
+    Credentials (``access_token``, ``client_id``, ``client_secret``,
+    ``webhook_secret``) follow one rule: the profile's ``LINEAR_AGENT_*``
+    value wins, and a top-level YAML value is only a fallback, so a rotated
+    ``.env`` secret always takes effect. ``extra:`` entries are copied as-is.
+    """
     seed: dict[str, Any] = {}
     for key in (
         "webhook_host",
@@ -387,8 +408,6 @@ def _apply_yaml_config(yaml_cfg: dict, platform_cfg: dict) -> dict[str, Any] | N
         "webhook_path",
         "workspace_id",
         "app_user_id",
-        "client_id",
-        "client_secret",
         "allowed_teams",
         "allowed_users",
         "allow_all_users",
@@ -420,13 +439,13 @@ def _apply_yaml_config(yaml_cfg: dict, platform_cfg: dict) -> dict[str, Any] | N
     if isinstance(extra, dict):
         seed.update(extra)
 
-    if platform_cfg.get("access_token") and not _str_env("LINEAR_AGENT_ACCESS_TOKEN"):
+    if platform_cfg.get("access_token") and not scoped_env("LINEAR_AGENT_ACCESS_TOKEN"):
         seed["access_token"] = platform_cfg["access_token"]
-    if platform_cfg.get("client_id") and not _str_env("LINEAR_AGENT_CLIENT_ID"):
+    if platform_cfg.get("client_id") and not scoped_env("LINEAR_AGENT_CLIENT_ID"):
         seed["client_id"] = platform_cfg["client_id"]
-    if platform_cfg.get("client_secret") and not _str_env("LINEAR_AGENT_CLIENT_SECRET"):
+    if platform_cfg.get("client_secret") and not scoped_env("LINEAR_AGENT_CLIENT_SECRET"):
         seed["client_secret"] = platform_cfg["client_secret"]
-    if platform_cfg.get("webhook_secret") and not _str_env("LINEAR_AGENT_WEBHOOK_SECRET"):
+    if platform_cfg.get("webhook_secret") and not scoped_env("LINEAR_AGENT_WEBHOOK_SECRET"):
         seed["webhook_secret"] = platform_cfg["webhook_secret"]
 
     return seed or None
@@ -444,7 +463,7 @@ def _resolve_access_token(config_token: Any, extra: dict[str, Any]) -> str:
         ("config token", config_token),
         ("yaml access_token", extra.get("access_token")),
         ("cached plugin-state token", _cached_access_token(extra)),
-        ("LINEAR_AGENT_ACCESS_TOKEN env", _str_env("LINEAR_AGENT_ACCESS_TOKEN")),
+        ("LINEAR_AGENT_ACCESS_TOKEN env", scoped_env("LINEAR_AGENT_ACCESS_TOKEN")),
     ):
         token = str(value or "").strip()
         if token:
@@ -492,19 +511,21 @@ class LinearAgentAdapter(BasePlatformAdapter):
         self._port = DEFAULT_PORT if port_val in (None, "") else int(port_val)
         self._webhook_path = _normalize_path(extra.get("webhook_path"))
         self._access_token = _resolve_access_token(config.token, extra)
-        self._webhook_secret = str(extra.get("webhook_secret") or _str_env("LINEAR_AGENT_WEBHOOK_SECRET") or "").strip()
+        self._webhook_secret = str(
+            extra.get("webhook_secret") or scoped_env("LINEAR_AGENT_WEBHOOK_SECRET") or ""
+        ).strip()
         self._allow_unsigned_webhooks = _bool_opt(
             extra,
             "allow_unsigned_webhooks",
             "LINEAR_AGENT_ALLOW_UNSIGNED_WEBHOOKS",
             False,
         )
-        self._workspace_id = str(extra.get("workspace_id") or _str_env("LINEAR_AGENT_WORKSPACE_ID") or "").strip()
-        self._app_user_id = str(extra.get("app_user_id") or _str_env("LINEAR_AGENT_APP_USER_ID") or "").strip()
+        self._workspace_id = str(extra.get("workspace_id") or scoped_env("LINEAR_AGENT_WORKSPACE_ID") or "").strip()
+        self._app_user_id = str(extra.get("app_user_id") or scoped_env("LINEAR_AGENT_APP_USER_ID") or "").strip()
         # YAML wins; LINEAR_AGENT_* env vars are fallbacks. The gateway auth
         # layer reads the same env vars independently.
-        self._allowed_teams = _list_value(extra.get("allowed_teams") or _str_env("LINEAR_AGENT_ALLOWED_TEAMS"))
-        self._allowed_users = _list_value(extra.get("allowed_users") or _str_env("LINEAR_AGENT_ALLOWED_USERS"))
+        self._allowed_teams = _list_value(extra.get("allowed_teams") or scoped_env("LINEAR_AGENT_ALLOWED_TEAMS"))
+        self._allowed_users = _list_value(extra.get("allowed_users") or scoped_env("LINEAR_AGENT_ALLOWED_USERS"))
         self._allow_all_users = _bool_opt(extra, "allow_all_users", "LINEAR_AGENT_ALLOW_ALL_USERS", False)
         self._ack_on_created = _boolish(extra.get("ack_on_created"), True)
         self._ack_body = str(extra.get("ack_body") or DEFAULT_ACK_BODY)
@@ -606,7 +627,6 @@ class LinearAgentAdapter(BasePlatformAdapter):
         app = web.Application(client_max_size=self._max_body_bytes)
         app.router.add_get("/health", self._handle_health)
         app.router.add_post(self._webhook_path, self._handle_webhook)
-        app.router.add_post(f"/p/{{profile}}{self._webhook_path}", self._handle_webhook)
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -638,8 +658,8 @@ class LinearAgentAdapter(BasePlatformAdapter):
         )
         register_adapter(self)
         # Resume only receipts that never entered the side-effecting phase.
-        for identity, body, headers, profile in self._get_delivery_journal().pending():
-            self._schedule_delivery(identity, headers, body, profile)
+        for identity, body, headers in self._get_delivery_journal().pending():
+            self._schedule_delivery(identity, headers, body)
         return True
 
     async def _discover_app_user_id(self) -> None:
@@ -958,12 +978,10 @@ class LinearAgentAdapter(BasePlatformAdapter):
             return web.json_response({"error": "Payload too large"}, status=413)
 
         raw_body = await request.read()
-        profile = request.match_info.get("profile") or None
         try:
             body, status = await self.handle_webhook(
                 dict(request.headers),
                 raw_body,
-                profile=profile,
                 deferred=True,
             )
         except Exception:
@@ -976,7 +994,6 @@ class LinearAgentAdapter(BasePlatformAdapter):
         headers: dict[str, str],
         raw_body: bytes,
         *,
-        profile: str | None = None,
         deferred: bool = False,
         accepted_receipt: bool = False,
         receipt_identity: str | None = None,
@@ -1080,11 +1097,11 @@ class LinearAgentAdapter(BasePlatformAdapter):
         if deferred:
             identity = f"{context.workspace_id}:{context.delivery_id}"
             try:
-                fresh = self._get_delivery_journal().accept(identity, raw_body, headers, profile)
+                fresh = self._get_delivery_journal().accept(identity, raw_body, headers)
             except ValueError:
                 return {"error": "Conflicting delivery identity"}, 400
             if fresh:
-                self._schedule_delivery(identity, headers, raw_body, profile)
+                self._schedule_delivery(identity, headers, raw_body)
             return {"status": "accepted" if fresh else "duplicate", "delivery_id": context.delivery_id}, 200
 
         if self._dedup.is_duplicate(context.delivery_id):
@@ -1103,7 +1120,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # beyond the required confirmation, and do NOT dispatch the activity
         # body as a prompt (Linear agent-signals contract).
         if context.action == "prompted" and context.signal == "stop":
-            return await self._handle_stop_signal(context, profile=profile)
+            return await self._handle_stop_signal(context)
 
         # Linear requires the webhook response within 5 seconds and an
         # acknowledging activity within 10 (else the session is marked
@@ -1152,7 +1169,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
         )
 
         try:
-            await self._dispatch_linear_message(context, message, payload, profile=profile)
+            await self._dispatch_linear_message(context, message, payload)
         except Exception as exc:  # noqa: BLE001 - send an Agent Activity error when possible
             logger.exception("[linear_agent] Dispatch failed for session %s", context.agent_session_id)
             await self.send_error_activity(
@@ -1185,20 +1202,18 @@ class LinearAgentAdapter(BasePlatformAdapter):
             self._delivery_journal = DeliveryJournal()
         return self._delivery_journal
 
-    def _schedule_delivery(self, identity: str, headers: dict[str, str], raw_body: bytes, profile: str | None) -> None:
-        task = asyncio.create_task(self._run_deferred_delivery(identity, headers, raw_body, profile))
+    def _schedule_delivery(self, identity: str, headers: dict[str, str], raw_body: bytes) -> None:
+        task = asyncio.create_task(self._run_deferred_delivery(identity, headers, raw_body))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
-    async def _run_deferred_delivery(
-        self, identity: str, headers: dict[str, str], raw_body: bytes, profile: str | None
-    ) -> None:
+    async def _run_deferred_delivery(self, identity: str, headers: dict[str, str], raw_body: bytes) -> None:
         journal = self._get_delivery_journal()
         if not journal.claim(identity):
             return
         try:
             response, status = await self.handle_webhook(
-                headers, raw_body, profile=profile, accepted_receipt=True, receipt_identity=identity
+                headers, raw_body, accepted_receipt=True, receipt_identity=identity
             )
             if status == 200 and response.get("status") not in {"error", "ignored"}:
                 journal.complete(identity)
@@ -1436,7 +1451,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
                 exc_info=True,
             )
 
-    def _build_source(self, context: LinearWebhookContext, *, profile: str | None = None):
+    def _build_source(self, context: LinearWebhookContext):
         """Build the SessionSource for a Linear context.
 
         Shared by dispatch and the stop-signal interrupt so both agree on the
@@ -1452,23 +1467,21 @@ class LinearAgentAdapter(BasePlatformAdapter):
             guild_id=context.workspace_id or self._workspace_id,
             message_id=context.delivery_id,
         )
-        if profile:
-            source.profile = profile
+        # source.profile is never set here: profile routing is Hermes' job
+        # (gateway.profile_routes), not something a webhook URL may choose.
         return source
 
-    def _session_key_for(self, context: LinearWebhookContext, *, profile: str | None = None) -> str:
+    def _session_key_for(self, context: LinearWebhookContext) -> str:
         """Reconstruct the session key that handle_message uses for dispatch.
 
         Mirrors BasePlatformAdapter.handle_message's build_session_key call
-        (same grouping flags, same source shape — including profile — as the
+        (same grouping flags, same source shape as the
         dispatch path) so the interrupt targets the same _active_sessions
         entry the running turn holds.
         """
-        return self._source_session_key(self._build_source(context, profile=profile))
+        return self._source_session_key(self._build_source(context))
 
-    async def _handle_stop_signal(
-        self, context: LinearWebhookContext, *, profile: str | None = None
-    ) -> tuple[dict[str, Any], int]:
+    async def _handle_stop_signal(self, context: LinearWebhookContext) -> tuple[dict[str, Any], int]:
         """Respect a human ``stop`` signal (Linear agent-signals contract).
 
         Halts any in-flight turn for this session, makes no further Linear
@@ -1486,7 +1499,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
             # session id, and the stop author's own key.
             dispatch_keys = set(self._agent_session_dispatch_keys.get(session_id, ()))
             dispatch_keys.update(key for key in active if session_id in key)
-            dispatch_keys.add(self._session_key_for(context, profile=profile))
+            dispatch_keys.add(self._session_key_for(context))
             logger.info(
                 "[linear_agent] Stop signal for session %s (active keys: %d)",
                 session_id,
@@ -1519,10 +1532,8 @@ class LinearAgentAdapter(BasePlatformAdapter):
         context: LinearWebhookContext,
         message: str,
         payload: dict[str, Any],
-        *,
-        profile: str | None = None,
     ) -> None:
-        source = self._build_source(context, profile=profile)
+        source = self._build_source(context)
         event = MessageEvent(
             text=message,
             message_type=MessageType.TEXT,
@@ -1709,7 +1720,7 @@ def interactive_setup() -> None:
                 client_id=client_id,
                 client_secret=client_secret,
                 env_path=get_env_path(),
-                scope=_str_env("LINEAR_AGENT_OAUTH_SCOPES") or DEFAULT_SCOPES,
+                scope=scoped_env("LINEAR_AGENT_OAUTH_SCOPES") or DEFAULT_SCOPES,
             )
             # The helper never returns token values; read the cached token
             # it persisted so the verify/auto-detect steps below can run.
@@ -1839,7 +1850,7 @@ def register(ctx) -> None:
         adapter_factory=lambda cfg: LinearAgentAdapter(cfg),
         check_fn=check_requirements,
         validate_config=validate_config,
-        is_connected=is_connected,
+        is_connected=validate_config,
         required_env=[],
         env_enablement_fn=_env_enablement,
         apply_yaml_config_fn=_apply_yaml_config,
@@ -1861,9 +1872,7 @@ def register(ctx) -> None:
             "'posted X in the thread'. Do NOT use linear_agent_create_comment "
             "to talk to the user in the CURRENT session; that duplicates the "
             "conversation and buries your reply. Comment tools are for OTHER "
-            "issues, when the user explicitly asks for a comment, or when a "
-            "'Reply in the source thread' instruction is present in your prompt "
-            "(then follow it exactly). To ask "
+            "issues, or when the user explicitly asks for a comment. To ask "
             "the user something, ask directly in your response (or via your "
             "clarify tool) — the session waits for their reply. "
             "For ALL Linear reads "
