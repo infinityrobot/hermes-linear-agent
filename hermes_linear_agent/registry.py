@@ -119,16 +119,3 @@ def clear_adapters() -> None:
     with _lock:
         _adapters.clear()
         _sessions.clear()
-
-
-def set_active_adapter(adapter: LinearAgentAdapter | None) -> None:
-    """Register ``adapter`` for its profile, or clear the current profile's slot when ``None``.
-
-    Kept for callers of the previous single-slot API.
-    """
-    if adapter is not None:
-        register_adapter(adapter)
-        return
-    key = current_profile_key()
-    with _lock:
-        _adapters.pop(key, None)

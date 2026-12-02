@@ -169,16 +169,11 @@ class LinearOAuthTokenManager:
                     "refresh_token": self.config.refresh_token,
                     "expires_at": self.config.expires_at,
                 }
+            if self.config.grant_type not in {"client_credentials", "refresh_token"}:
+                raise LinearOAuthError("Unsupported Linear OAuth grant type")
             token_data: dict[str, Any] | None = None
-            if self.config.grant_type == "client_credentials":
-                token_data = await _async_client_credentials_token(
-                    token_url=self.config.token_url,
-                    client_id=self.config.client_id,
-                    client_secret=self.config.client_secret,
-                    scope=self.config.oauth_scopes,
-                    session_factory=self.config.session_factory,
-                )
-            elif self.config.grant_type == "refresh_token" and self.config.can_refresh:
+            refresh_revoked = False
+            if self.config.grant_type == "refresh_token" and self.config.can_refresh:
                 try:
                     token_data = await _async_refresh_token(
                         token_url=self.config.token_url,
@@ -188,22 +183,38 @@ class LinearOAuthTokenManager:
                         session_factory=self.config.session_factory,
                     )
                 except LinearOAuthError as exc:
-                    if "invalid_grant" in str(exc).lower():
-                        # The refresh token was revoked or expired. Discard it so
-                        # later attempts don't keep retrying a dead credential,
-                        # and tell the operator how to recover.
-                        self.config.refresh_token = ""
-                        raise LinearOAuthError(
-                            "Linear refresh token was revoked or expired; re-run the "
-                            "Linear OAuth flow (see the hermes-linear-agent README) "
-                            "or configure LINEAR_AGENT_CLIENT_ID/LINEAR_AGENT_CLIENT_SECRET "
-                            "for client-credentials tokens"
-                        ) from exc
-                    raise
-            elif self.config.grant_type not in {"client_credentials", "refresh_token"}:
-                raise LinearOAuthError("Unsupported Linear OAuth grant type")
-            else:
-                raise LinearOAuthError("Configured refresh-token grant has no refresh token")
+                    if "invalid_grant" not in str(exc).lower():
+                        raise
+                    # The refresh token was revoked or expired. Discard it so
+                    # later attempts don't keep retrying a dead credential, and
+                    # recover through the client-credentials grant below.
+                    self.config.refresh_token = ""
+                    refresh_revoked = True
+                    logger.warning(
+                        "Linear refresh token was revoked or expired; switching to client-credentials app tokens"
+                    )
+            if token_data is None:
+                # The client-credentials grant: configured, or the fallback once a
+                # refresh-token grant has no usable refresh token.
+                if not self.config.can_client_credentials:
+                    raise LinearOAuthError("Configured refresh-token grant has no refresh token")
+                self.config.grant_type = "client_credentials"
+                try:
+                    token_data = await _async_client_credentials_token(
+                        token_url=self.config.token_url,
+                        client_id=self.config.client_id,
+                        client_secret=self.config.client_secret,
+                        scope=self.config.oauth_scopes,
+                        session_factory=self.config.session_factory,
+                    )
+                except LinearOAuthError as exc:
+                    if not refresh_revoked:
+                        raise
+                    raise LinearOAuthError(
+                        "Linear refresh token was revoked or expired and the client-credentials "
+                        f"grant failed ({exc}); enable client credentials for the Linear app or "
+                        "re-run the Linear OAuth flow (see the hermes-linear-agent README)"
+                    ) from exc
             if token_data is None:
                 raise LinearOAuthError("Linear OAuth token request did not produce a response")
             self._apply_token_response(token_data)

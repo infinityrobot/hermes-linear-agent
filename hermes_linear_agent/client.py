@@ -56,7 +56,8 @@ def _require_policy(
     Every write method must call this before executing its mutation so that
     all writes fail closed when the operator has not opted in.
     """
-    if not (mutation_policy or {}).get(key, False):
+    # Exactly True: a truthy non-boolean (a quoted "false") must not enable a write.
+    if (mutation_policy or {}).get(key) is not True:
         raise LinearApiError(f"{what} is disabled by mutation_policy (enable '{key}')")
 
 

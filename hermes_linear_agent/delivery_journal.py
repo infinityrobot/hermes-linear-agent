@@ -48,7 +48,7 @@ class DeliveryJournal:
         finally:
             db.close()
 
-    def accept(self, identity: str, body: bytes, headers: dict[str, str], profile: str | None) -> bool:
+    def accept(self, identity: str, body: bytes, headers: dict[str, str]) -> bool:
         """Insert one receipt atomically before telling Linear HTTP 200."""
         digest = hashlib.sha256(body).hexdigest()
         # Persist only the headers needed to revalidate the signed delivery:
@@ -67,7 +67,8 @@ class DeliveryJournal:
                 return False
             db.execute(
                 "INSERT INTO deliveries (id,digest,body,headers,profile,state,received_at) VALUES (?,?,?,?,?,'pending',?)",
-                (identity, digest, body, json.dumps(stored_headers), profile, time.time()),
+                # profile stays NULL: kept for schema compatibility only.
+                (identity, digest, body, json.dumps(stored_headers), None, time.time()),
             )
             return True
 
@@ -101,11 +102,11 @@ class DeliveryJournal:
                 (time.time(), identity),
             )
 
-    def pending(self) -> list[tuple[str, bytes, dict[str, str], str | None]]:
+    def pending(self) -> list[tuple[str, bytes, dict[str, str]]]:
         with self._connect() as db:
             return [
-                (identity, body, json.loads(headers), profile)
-                for identity, body, headers, profile in db.execute(
-                    "SELECT id,body,headers,profile FROM deliveries WHERE state IN ('pending','preparing') ORDER BY received_at"
+                (identity, body, json.loads(headers))
+                for identity, body, headers in db.execute(
+                    "SELECT id,body,headers FROM deliveries WHERE state IN ('pending','preparing') ORDER BY received_at"
                 )
             ]
