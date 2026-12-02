@@ -11,11 +11,17 @@ home they were built for, and tools resolve the adapter for the profile whose
 turn they run in (Hermes binds that profile's home around every routed turn).
 A single process-wide slot would let the last profile to connect serve every
 profile's tool calls, and one profile's disconnect would strand the others.
+
+Hermes can also route a Linear session to a profile other than the one whose
+adapter received it (``gateway.profile_routes``). Each dispatched session is
+therefore bound to its receiving adapter, and a tool running in a Linear
+session's turn resolves that adapter first, whatever profile the turn runs as.
 """
 
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from typing import TYPE_CHECKING
 
 from hermes_constants import get_hermes_home, hermes_home_key
@@ -23,8 +29,17 @@ from hermes_constants import get_hermes_home, hermes_home_key
 if TYPE_CHECKING:
     from .adapter import LinearAgentAdapter
 
+try:  # Published plugin API: the routed turn's session variables.
+    from gateway.session_context import get_session_env
+except ImportError:  # pragma: no cover - older Hermes without session context
+    get_session_env = None  # type: ignore[assignment]
+
+PLATFORM = "linear_agent"
+_MAX_SESSIONS = 1024
+
 _lock = threading.Lock()
 _adapters: dict[str, LinearAgentAdapter] = {}
+_sessions: OrderedDict[str, LinearAgentAdapter] = OrderedDict()
 
 
 def current_profile_key() -> str:
@@ -45,19 +60,44 @@ def register_adapter(adapter: LinearAgentAdapter) -> None:
 
 
 def unregister_adapter(adapter: LinearAgentAdapter) -> None:
-    """Forget ``adapter`` unless its profile has since connected a newer one."""
+    """Forget ``adapter`` (and its sessions) unless its profile has since connected a newer one."""
     key = _key_for(adapter)
     with _lock:
         if _adapters.get(key) is adapter:
             del _adapters[key]
+        for chat_id in [chat for chat, owner in _sessions.items() if owner is adapter]:
+            del _sessions[chat_id]
+
+
+def bind_session(chat_id: str, adapter: LinearAgentAdapter) -> None:
+    """Record that ``adapter`` received the Linear session ``chat_id``."""
+    if not chat_id:
+        return
+    with _lock:
+        _sessions[chat_id] = adapter
+        _sessions.move_to_end(chat_id)
+        while len(_sessions) > _MAX_SESSIONS:
+            _sessions.popitem(last=False)
+
+
+def _current_session_adapter() -> LinearAgentAdapter | None:
+    """The adapter that received the Linear session this turn belongs to, if any."""
+    if get_session_env is None or get_session_env("HERMES_SESSION_PLATFORM") != PLATFORM:
+        return None
+    chat_id = get_session_env("HERMES_SESSION_CHAT_ID")
+    with _lock:
+        return _sessions.get(chat_id) if chat_id else None
 
 
 def get_active_adapter() -> LinearAgentAdapter:
-    """Return the connected adapter for the current profile.
+    """Return the adapter for the current turn: its Linear session's, else its profile's.
 
-    Fails closed: another profile's adapter is never returned, so a tool call
-    can't borrow a different profile's Linear credentials or mutation policy.
+    Fails closed: an unrelated profile's adapter is never returned, so a tool
+    call can't borrow another profile's Linear credentials or mutation policy.
     """
+    session_adapter = _current_session_adapter()
+    if session_adapter is not None:
+        return session_adapter
     key = current_profile_key()
     with _lock:
         adapter = _adapters.get(key)
@@ -73,6 +113,7 @@ def clear_adapters() -> None:
     """Forget every registered adapter (tests)."""
     with _lock:
         _adapters.clear()
+        _sessions.clear()
 
 
 def set_active_adapter(adapter: LinearAgentAdapter | None) -> None:

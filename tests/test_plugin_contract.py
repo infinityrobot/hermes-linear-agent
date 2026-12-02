@@ -29,6 +29,8 @@ PUBLISHED_HERMES_MODULES = {
     "gateway.config",
     "gateway.platforms.base",
     "gateway.platforms.helpers",
+    # Routed turn session variables (plugin_api.json: gateway.session_context:get_session_env).
+    "gateway.session_context",
     "hermes_cli.cli_output",
     "hermes_cli.config",
     "hermes_cli.setup",
