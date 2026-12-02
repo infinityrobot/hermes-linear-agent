@@ -1174,6 +1174,16 @@ class LinearAgentAdapter(BasePlatformAdapter):
                 context.agent_session_id,
             )
             return
+        if root_id == context.source_comment_id:
+            # A top-level mention: Linear hosts the session on that comment and
+            # already posts the response into its thread, so a mirror there would
+            # only duplicate the reply (and its notifications).
+            logger.info(
+                "[linear_agent] Source comment %s hosts session %s; Linear already replies there, skipping mirror",
+                context.source_comment_id,
+                context.agent_session_id,
+            )
+            return
         if len(self._source_thread_routes) >= 256:
             self._source_thread_routes.clear()
         self._source_thread_routes[context.agent_session_id] = (context.issue_id, root_id)
