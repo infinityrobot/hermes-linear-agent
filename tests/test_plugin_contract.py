@@ -27,6 +27,8 @@ PUBLISHED_HERMES_MODULES = {
     # (plugin_api.json group 0; developer-guide/plugins/public-api.md).
     "agent.secret_scope",
     "gateway.config",
+    # PlatformEntry fields, to pass display_tier only to hosts that know it (plugin_api.json).
+    "gateway.platform_registry",
     "gateway.platforms.base",
     "gateway.platforms.helpers",
     # Routed turn session variables (plugin_api.json: gateway.session_context:get_session_env).

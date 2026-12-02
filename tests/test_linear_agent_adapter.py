@@ -2621,3 +2621,147 @@ def test_register_wires_interactive_setup():
     ctx = _PluginContext()
     register(ctx)
     assert callable(ctx.registered.get("setup_fn"))
+
+
+@pytest.mark.asyncio
+async def test_a_permanent_mirror_failure_is_not_resent_as_a_second_response():
+    """Hermes' plain-text fallback re-sends the whole payload with a warning prefix.
+    After the canonical response landed, that duplicated the answer in the session."""
+
+    class BrokenMirrorClient(_FakeLinearClient):
+        async def create_comment(self, issue_id, body, *, parent_id=None, mutation_policy=None):
+            self.calls.append(("comment", issue_id, parent_id))
+            raise RuntimeError("Entity not found: root comment was deleted")
+
+    client = BrokenMirrorClient()
+    adapter = _make_adapter(
+        client=client, extra={"reply_in_source_thread": True, "mutation_policy": {"create_comments": True}}
+    )
+    adapter._source_thread_routes["session-1"] = ("issue-1", "root-1")
+
+    result = await adapter._send_with_retry("session-1", "Final answer", max_retries=1, base_delay=0)
+
+    assert not result.success
+    assert [call for call in client.calls if call[0] == "response"] == [("response", "session-1", "Final answer")]
+
+
+@pytest.mark.asyncio
+async def test_a_transient_mirror_failure_retries_only_the_mirror():
+    class FlakyMirrorClient(_FakeLinearClient):
+        def __init__(self):
+            super().__init__()
+            self.mirror_attempts = 0
+
+        async def create_comment(self, issue_id, body, *, parent_id=None, mutation_policy=None):
+            self.mirror_attempts += 1
+            if self.mirror_attempts == 1:
+                raise ConnectionError("Connection reset by peer")
+            return {"id": "mirrored-1"}
+
+    client = FlakyMirrorClient()
+    adapter = _make_adapter(
+        client=client, extra={"reply_in_source_thread": True, "mutation_policy": {"create_comments": True}}
+    )
+    adapter._source_thread_routes["session-1"] = ("issue-1", "root-1")
+
+    result = await adapter._send_with_retry("session-1", "Final answer", max_retries=2, base_delay=0)
+
+    assert result.success
+    assert client.mirror_attempts == 2
+    assert [call for call in client.calls if call[0] == "response"] == [("response", "session-1", "Final answer")]
+
+
+@pytest.mark.asyncio
+async def test_a_partly_sent_long_response_is_not_resent_from_the_start():
+    class SecondChunkFailsClient(_FakeLinearClient):
+        async def create_response(self, agent_session_id, body, **kwargs):
+            if any(call[0] == "response" for call in self.calls):
+                raise RuntimeError("Argument Validation Error")
+            return await super().create_response(agent_session_id, body, **kwargs)
+
+    client = SecondChunkFailsClient()
+    adapter = _make_adapter(client=client)
+    long_answer = "word " * (adapter.MAX_MESSAGE_LENGTH // 5 + 50)
+
+    result = await adapter._send_with_retry("session-1", long_answer, max_retries=1, base_delay=0)
+
+    assert not result.success
+    assert len([call for call in client.calls if call[0] == "response"]) == 1
+
+
+def test_register_declares_the_low_display_tier():
+    class Ctx:
+        registered: dict = {}
+
+        def register_platform(self, **kwargs):
+            Ctx.registered = kwargs
+
+        def register_tool(self, **_kwargs):
+            return None
+
+    register(Ctx())
+    assert Ctx.registered.get("display_tier") == "low"
+
+
+@pytest.mark.asyncio
+async def test_connect_fails_cleanly_when_the_port_is_taken(monkeypatch):
+    import socket
+
+    import gateway.status as status_mod
+
+    released = []
+    monkeypatch.setattr(status_mod, "acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
+    monkeypatch.setattr(
+        "gateway.status_scoped_locks.release_scoped_lock", lambda scope, identity: released.append(identity)
+    )
+
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    try:
+        port = holder.getsockname()[1]
+        adapter = _make_adapter(extra={"webhook_host": "127.0.0.1", "webhook_port": port})
+
+        assert await adapter.connect() is False
+        assert adapter._runner is None
+        assert len(released) == 1
+    finally:
+        holder.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_from_another_human_after_admission_interrupts_the_running_turn():
+    """Hermes' handle_message returns once the turn is admitted and runs it in the
+    background, so the dispatch key must outlive handle_message."""
+    from gateway.platforms.base import ProcessingOutcome
+
+    from hermes_linear_agent.webhook import extract_context
+
+    client = _FakeLinearClient()
+    adapter = _make_adapter(client=client, extra={"thread_sessions_per_user": True})
+    admitted = []
+
+    async def admit_and_return(event):
+        # Like the real base: start the turn in the background, return at once.
+        admitted.append(event)
+        adapter._active_sessions[adapter._source_session_key(event.source)] = asyncio.Event()
+
+    adapter.handle_message = admit_and_return
+    created = _prompted_payload(event_id="evt-running")
+    created["agentActivity"]["userId"] = "original-author"
+    context = extract_context(created, _headers(_body(created), "secret", delivery_id="evt-running"))
+    await adapter._dispatch_linear_message(context, "Run", created)
+    running_key = adapter._source_session_key(admitted[0].source)
+
+    stopped = _stop_prompted_payload()
+    stopped["agentActivity"]["userId"] = "different-author"
+    stopped_raw = _body(stopped)
+    reply, status = await adapter.handle_webhook(
+        _headers(stopped_raw, "secret", delivery_id="evt-late-stop"), stopped_raw
+    )
+
+    assert status == 200 and reply["status"] == "stopped"
+    assert adapter._active_sessions[running_key].is_set()
+
+    await adapter.on_processing_complete(admitted[0], ProcessingOutcome.CANCELLED)
+    assert "session-1" not in adapter._agent_session_dispatch_keys

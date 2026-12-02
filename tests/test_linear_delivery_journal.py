@@ -111,3 +111,83 @@ async def test_failed_dispatch_does_not_mark_accepted_delivery_complete(tmp_path
     await adapter._run_deferred_delivery("work:failure", {}, b"{}", None)
     with sqlite3.connect(journal.path) as db:
         assert db.execute("SELECT state FROM deliveries WHERE id='work:failure'").fetchone() == ("working",)
+
+
+def test_receipts_keep_every_header_the_verifier_reads(tmp_path):
+    journal = DeliveryJournal(tmp_path / "journal.sqlite3")
+    headers = {
+        "X-Linear-Signature": "sig",
+        "X-Linear-Timestamp": "1700000000000",
+        "X-Linear-Delivery": "d2",
+        "Authorization": "never persist this",
+    }
+    assert journal.accept("alias:1", b"{}", headers, None)
+    ((_identity, _body, stored, _profile),) = journal.pending()
+    assert stored == {"X-Linear-Signature": "sig", "X-Linear-Timestamp": "1700000000000", "X-Linear-Delivery": "d2"}
+
+
+def _replay_adapter(tmp_path, monkeypatch, dispatched):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter = LinearAgentAdapter(
+        PlatformConfig(
+            enabled=True,
+            extra={
+                "access_token": "placeholder",
+                "webhook_secret": "test-secret",
+                "allow_all_users": True,
+                "ack_on_created": False,
+                "auto_start_on_delegation": False,
+            },
+        ),
+        client=cast(LinearGraphQLClient, SlowClient()),
+    )
+
+    async def handler(event):
+        dispatched.append(event)
+
+    adapter.handle_message = handler
+    return adapter
+
+
+_PROMPT = {
+    "action": "prompted",
+    "agentSession": {"id": "session-1", "issueId": "issue-1"},
+    "agentActivity": {"id": "activity-1", "userId": "user-1", "content": {"body": "Please check"}},
+    "organizationId": "workspace-1",
+}
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_replayed_after_the_freshness_window_still_verifies(tmp_path, monkeypatch):
+    dispatched = []
+    adapter = _replay_adapter(tmp_path, monkeypatch, dispatched)
+    raw, headers = signed(_PROMPT)
+    accepted_at_ms = int(time.time() * 1000)
+    headers["Linear-Timestamp"] = str(accepted_at_ms)
+    journal = adapter._get_delivery_journal()
+    assert journal.accept("late:1", raw, headers, None)
+
+    # The gateway restarts ten minutes later and replays the receipt.
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 600)
+    await adapter._run_deferred_delivery("late:1", headers, raw, None)
+
+    assert len(dispatched) == 1
+    assert journal.pending() == []
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_refused_on_replay_is_finalized_not_retried(tmp_path, monkeypatch):
+    dispatched = []
+    adapter = _replay_adapter(tmp_path, monkeypatch, dispatched)
+    raw, headers = signed(_PROMPT)
+    headers["Linear-Signature"] = "0" * 64  # no longer verifies (for example a rotated secret)
+    journal = adapter._get_delivery_journal()
+    assert journal.accept("bad:1", raw, headers, None)
+
+    await adapter._run_deferred_delivery("bad:1", headers, raw, None)
+
+    assert dispatched == []
+    assert journal.pending() == []
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT state FROM deliveries WHERE id='bad:1'").fetchone() == ("rejected",)

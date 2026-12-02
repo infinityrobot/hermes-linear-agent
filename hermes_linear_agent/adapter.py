@@ -11,10 +11,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 try:
-    from aiohttp import web
+    from aiohttp import ClientConnectionError, web
 
     AIOHTTP_AVAILABLE = True
 except ImportError:  # pragma: no cover - dependency checked at registration
+    ClientConnectionError = ConnectionError  # type: ignore[assignment,misc]
     web = None  # type: ignore[assignment]
     AIOHTTP_AVAILABLE = False
 
@@ -23,6 +24,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
+    ProcessingOutcome,
     SendResult,
     resolve_proxy_url,
 )
@@ -274,6 +276,20 @@ def _merge_policy(value: Any) -> dict[str, Any]:
             )
         policy.update(value)
     return policy
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """A network failure worth retrying; Hermes only matches class-like names in the message."""
+    return isinstance(exc, (ConnectionError, TimeoutError, ClientConnectionError))
+
+
+def _partial_delivery(content: str, **extra: Any) -> dict[str, Any]:
+    """``SendResult.raw_response`` for a partly delivered send (Hermes' ``partial_overflow`` contract).
+
+    Hermes then never re-sends the whole payload as plain text (which would
+    duplicate what is already visible) and resumes via ``_resume_partial_send``.
+    """
+    return {"partial_overflow": True, "content": content, **extra}
 
 
 def _split_message(content: str, limit: int) -> list[str]:
@@ -554,7 +570,10 @@ class LinearAgentAdapter(BasePlatformAdapter):
         self._response_progress: dict[tuple[str, str], dict[str, Any]] = {}
         # A prompted stop may come from a different human than the one who
         # started the turn; remember actual dispatch keys, not the stop author.
-        self._agent_session_dispatch_keys: dict[str, dict[str, int]] = {}
+        # Hermes session keys of turns dispatched for each Linear agent session,
+        # held until Hermes reports the turn finished (``on_processing_complete``):
+        # ``handle_message`` returns at admission, long before the turn ends.
+        self._agent_session_dispatch_keys: dict[str, set[str]] = {}
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not AIOHTTP_AVAILABLE:
@@ -591,8 +610,22 @@ class LinearAgentAdapter(BasePlatformAdapter):
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, self._host, self._port)
-        await site.start()
+        try:
+            await web.TCPSite(self._runner, self._host, self._port).start()
+        except OSError as exc:
+            # Port taken (often another profile on the default 8651): release
+            # what this attempt holds so a later connect starts clean.
+            await self._runner.cleanup()
+            self._runner = None
+            self._release_platform_lock()
+            logger.error(
+                "[linear_agent] Could not bind %s:%d: %s. Give each profile running the plugin its own "
+                "linear_agent.webhook_port.",
+                self._host,
+                self._port,
+                exc,
+            )
+            return False
         bind_pooled_loop = getattr(self._client, "bind_pooled_loop", None)
         if bind_pooled_loop is not None:
             bind_pooled_loop()
@@ -742,7 +775,14 @@ class LinearAgentAdapter(BasePlatformAdapter):
                 progress["activity"] = activity
         except Exception as exc:  # noqa: BLE001 - adapter boundary returns SendResult
             logger.warning("[linear_agent] Failed to create response activity: %s", exc)
-            return SendResult(success=False, error=str(exc))
+            retryable = _is_transient(exc)
+            if progress["canonical_chunks"]:
+                # Part of the response is already in the session: a plain-text
+                # re-send of the whole would duplicate it.
+                return SendResult(
+                    success=False, error=str(exc), raw_response=_partial_delivery(content), retryable=retryable
+                )
+            return SendResult(success=False, error=str(exc), retryable=retryable)
 
         source_reply: dict[str, Any] | None = None
         source_route = self._source_thread_routes.get(agent_session_id)
@@ -775,7 +815,8 @@ class LinearAgentAdapter(BasePlatformAdapter):
                     success=False,
                     message_id=str(activity.get("id") or ""),
                     error=f"Agent response created, but source-thread mirror failed: {exc}",
-                    raw_response=activity,
+                    raw_response=_partial_delivery(content, agent_activity=activity),
+                    retryable=_is_transient(exc),
                 )
         self._response_progress.pop(progress_key, None)
         return SendResult(
@@ -783,6 +824,25 @@ class LinearAgentAdapter(BasePlatformAdapter):
             message_id=str(activity.get("id") or ""),
             raw_response={"agent_activity": activity, "source_comment": source_reply} if source_reply else activity,
         )
+
+    async def _resume_partial_send(
+        self,
+        chat_id: str,
+        result: SendResult,
+        *,
+        reply_to: str | None,
+        metadata: Any,
+    ) -> SendResult | None:
+        """Retry only what a partly delivered response is missing.
+
+        ``send`` records each delivered response chunk and mirror chunk per
+        (session, content), so replaying the same content resumes after them.
+        """
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        content = raw.get("content")
+        if not isinstance(content, str) or not content:
+            return None
+        return await self.send(chat_id, content, reply_to=reply_to, metadata=metadata)
 
     async def send_error_activity(self, agent_session_id: str, body: str) -> SendResult:
         issue_id = self._issue_reply_target(agent_session_id)
@@ -922,7 +982,10 @@ class LinearAgentAdapter(BasePlatformAdapter):
         receipt_identity: str | None = None,
     ) -> tuple[dict[str, Any], int]:
         if self._webhook_secret:
-            if not verify_linear_signature(headers, raw_body, self._webhook_secret):
+            # A journaled receipt was verified fresh on arrival; on replay only
+            # the HMAC is rechecked, or a restart after 60s could never succeed.
+            tolerance = None if accepted_receipt else 60
+            if not verify_linear_signature(headers, raw_body, self._webhook_secret, tolerance_seconds=tolerance):
                 logger.warning(
                     "[linear_agent] Invalid webhook signature; signature_headers=%s body_bytes=%d",
                     describe_signature_headers(headers),
@@ -1139,6 +1202,16 @@ class LinearAgentAdapter(BasePlatformAdapter):
             )
             if status == 200 and response.get("status") not in {"error", "ignored"}:
                 journal.complete(identity)
+            elif 400 <= status < 500:
+                # Refused for good (signature, payload, authorization): finalize
+                # it rather than retry it on every connect.
+                journal.reject(identity)
+                logger.error(
+                    "[linear_agent] Accepted delivery %s was refused on replay (HTTP %d: %s); marked rejected",
+                    identity,
+                    status,
+                    response.get("error") or response.get("status"),
+                )
             else:
                 logger.error(
                     "[linear_agent] Accepted delivery %s did not complete (HTTP %d, status %s); inspect journal",
@@ -1408,9 +1481,12 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # turn is active, which keeps stop idempotent.
         try:
             active = getattr(self, "_active_sessions", {})
-            dispatch_keys = self._agent_session_dispatch_keys.get(session_id) or {
-                self._session_key_for(context, profile=profile)
-            }
+            # Every turn running for this Linear session, whoever started it:
+            # tracked dispatches, any active Hermes session keyed on this
+            # session id, and the stop author's own key.
+            dispatch_keys = set(self._agent_session_dispatch_keys.get(session_id, ()))
+            dispatch_keys.update(key for key in active if session_id in key)
+            dispatch_keys.add(self._session_key_for(context, profile=profile))
             logger.info(
                 "[linear_agent] Stop signal for session %s (active keys: %d)",
                 session_id,
@@ -1464,16 +1540,39 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # registered toolset), not through the event object.
         bind_session(str(source.chat_id or ""), self)
         dispatch_key = self._source_session_key(source)
-        keys = self._agent_session_dispatch_keys.setdefault(context.agent_session_id, {})
-        keys[dispatch_key] = keys.get(dispatch_key, 0) + 1
+        self._track_dispatch(context.agent_session_id, dispatch_key)
         try:
             await self.handle_message(event)
-        finally:
-            keys[dispatch_key] -= 1
-            if keys[dispatch_key] == 0:
-                del keys[dispatch_key]
-            if not keys:
-                self._agent_session_dispatch_keys.pop(context.agent_session_id, None)
+        except BaseException:
+            # Never admitted, so no turn will report completion.
+            self._untrack_dispatch(context.agent_session_id, dispatch_key)
+            raise
+
+    _MAX_TRACKED_SESSIONS = 512
+
+    def _track_dispatch(self, agent_session_id: str, session_key: str) -> None:
+        keys = self._agent_session_dispatch_keys.setdefault(agent_session_id, set())
+        keys.add(session_key)
+        while len(self._agent_session_dispatch_keys) > self._MAX_TRACKED_SESSIONS:
+            # Oldest first. A lingering key is harmless: interrupting an idle
+            # session is a no-op.
+            self._agent_session_dispatch_keys.pop(next(iter(self._agent_session_dispatch_keys)))
+
+    def _untrack_dispatch(self, agent_session_id: str, session_key: str) -> None:
+        keys = self._agent_session_dispatch_keys.get(agent_session_id)
+        if keys is None:
+            return
+        keys.discard(session_key)
+        if not keys:
+            self._agent_session_dispatch_keys.pop(agent_session_id, None)
+
+    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
+        """Forget a turn's session key once Hermes has finished it."""
+        source = getattr(event, "source", None)
+        agent_session_id = str(getattr(source, "chat_id", "") or "")
+        if source is not None and agent_session_id:
+            self._untrack_dispatch(agent_session_id, self._source_session_key(source))
+        await super().on_processing_complete(event, outcome)
 
 
 # Issue IDs (UUIDs) and identifiers (e.g. "ENG-123") only — anything else is
@@ -1706,6 +1805,26 @@ def interactive_setup() -> None:
     print("  4. Restart the gateway, then @-mention the agent on an issue.")
 
 
+def _display_defaults() -> dict[str, Any]:
+    """Hermes display tier for Linear: ``low`` (no message editing).
+
+    Agent Activities cannot be edited, so tool-progress lines and interim
+    commentary would each become a permanent ``response`` activity, which
+    Linear treats as the session's answer. Older hosts without the field
+    reject unknown keywords, so it is only passed where it exists.
+    """
+    try:
+        import dataclasses
+
+        from gateway.platform_registry import PlatformEntry
+
+        if "display_tier" in {f.name for f in dataclasses.fields(PlatformEntry)}:
+            return {"display_tier": "low"}
+    except Exception:  # noqa: BLE001 - an older host simply keeps its defaults
+        pass
+    return {}
+
+
 def register(ctx) -> None:
     """Plugin entry point called by Hermes plugin discovery."""
     # See tools.register_tools_with_context: tracks the toolset as
@@ -1714,6 +1833,7 @@ def register(ctx) -> None:
 
     _tools.register_tools_with_context(ctx)
     ctx.register_platform(
+        **_display_defaults(),
         name="linear_agent",
         label="Linear Agent",
         adapter_factory=lambda cfg: LinearAgentAdapter(cfg),

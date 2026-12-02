@@ -17,6 +17,10 @@ from pathlib import Path
 
 from hermes_cli.config import get_hermes_home
 
+from .webhook import SIGNATURE_HEADERS, TIMESTAMP_HEADERS, WEBHOOK_ID_HEADERS
+
+_REPLAY_HEADERS = frozenset(name.lower() for name in (*SIGNATURE_HEADERS, *TIMESTAMP_HEADERS, *WEBHOOK_ID_HEADERS))
+
 
 class DeliveryJournal:
     def __init__(self, path: Path | None = None):
@@ -47,21 +51,15 @@ class DeliveryJournal:
     def accept(self, identity: str, body: bytes, headers: dict[str, str], profile: str | None) -> bool:
         """Insert one receipt atomically before telling Linear HTTP 200."""
         digest = hashlib.sha256(body).hexdigest()
-        # Persist only the headers needed to revalidate the signed delivery.
-        keep = {
-            "linear-signature",
-            "linear-timestamp",
-            "linear-delivery",
-            "linear-delivery-id",
-            "webhook-id",
-            "webhook-timestamp",
-            "webhook-signature",
-        }
-        stored_headers = {key: value for key, value in headers.items() if key.lower() in keep}
+        # Persist only the headers needed to revalidate the signed delivery:
+        # exactly the names the verifier reads, so no accepted alias is lost.
+        stored_headers = {key: value for key, value in headers.items() if key.lower() in _REPLAY_HEADERS}
         with self._connect() as db:
             # Keep receipts beyond Linear's 1m/1h/6h retries; never evict
             # an ambiguous or pending receipt merely because it is old.
-            db.execute("DELETE FROM deliveries WHERE state='done' AND finished_at<?", (time.time() - 86400,))
+            db.execute(
+                "DELETE FROM deliveries WHERE state IN ('done','rejected') AND finished_at<?", (time.time() - 86400,)
+            )
             existing = db.execute("SELECT digest FROM deliveries WHERE id=?", (identity,)).fetchone()
             if existing:
                 if existing[0] != digest:
@@ -92,6 +90,14 @@ class DeliveryJournal:
         with self._connect() as db:
             db.execute(
                 "UPDATE deliveries SET state='done', finished_at=? WHERE id=? AND state IN ('preparing','working')",
+                (time.time(), identity),
+            )
+
+    def reject(self, identity: str) -> None:
+        """Finalize a receipt whose replay was refused for good (signature, payload, auth)."""
+        with self._connect() as db:
+            db.execute(
+                "UPDATE deliveries SET state='rejected', finished_at=? WHERE id=? AND state IN ('pending','preparing')",
                 (time.time(), identity),
             )
 
