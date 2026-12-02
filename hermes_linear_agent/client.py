@@ -760,13 +760,17 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
     # --- Read helpers ---
     @staticmethod
     def _team_filter(team: str) -> dict[str, Any]:
-        """UUID-ish values filter by team id; short values are team keys."""
+        """Match a team by UUID, or by key (``ENG``) or name (``Engineering``) ignoring case.
+
+        The one team matcher for every lookup (issues, cycles, projects,
+        labels, workflow states), so a value that works in one works in all.
+        """
         value = str(team or "").strip()
         if not value:
             return {}
         if _UUID_RE.match(value):
             return {"id": {"eq": value}}
-        return {"key": {"eq": value}}
+        return {"or": [{"key": {"eqIgnoreCase": value}}, {"name": {"eqIgnoreCase": value}}]}
 
     async def _list_nodes(
         self,
@@ -805,18 +809,31 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
             variables["filter"] = {"name": {"contains": query}}
         return await self._list_nodes(q, "teams", variables)
 
+    async def _resolve_team_id(self, team: str) -> str:
+        """Resolve a team UUID, key (``ENG``) or name (``Engineering``) to its id."""
+        value = str(team or "").strip()
+        if _UUID_RE.match(value):
+            return value
+        q = """
+        query TeamByKeyOrName($filter: TeamFilter) {
+          teams(first: 2, filter: $filter) { nodes { id key name } }
+        }
+        """
+        teams = await self._list_nodes(q, "teams", {"filter": self._team_filter(value)})
+        if not teams:
+            raise LinearApiError(f"No team found matching '{value}' (by id, key or name)")
+        # A key match is exact; prefer it over a team whose name happens to equal another's key.
+        key_match = next((t for t in teams if str(t.get("key") or "").lower() == value.lower()), None)
+        return str((key_match or teams[0])["id"])
+
     async def list_issue_statuses(
         self, team_id: str | None = None, team_name: str | None = None
     ) -> list[dict[str, Any]]:
-        """List workflow states (statuses) for a team. Accepts team UUID or name."""
-        if not team_id and not team_name:
+        """List workflow states (statuses) for a team given its UUID, key or name."""
+        team = team_id or team_name
+        if not team:
             raise LinearApiError("team_id or team_name is required")
-
-        if team_name and not team_id:
-            teams = await self.list_teams(query=team_name, limit=5)
-            if not teams:
-                raise LinearApiError(f"No team found matching '{team_name}'")
-            team_id = teams[0]["id"]
+        team_id = await self._resolve_team_id(team)
 
         q = """
         query WorkflowStates($first: Int, $filter: WorkflowStateFilter) {
@@ -841,7 +858,7 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
 
     async def get_issue_status(self, name: str, team: str | None = None) -> dict[str, Any] | None:
         """Get a specific workflow state by name (optionally scoped to a team)."""
-        statuses = await self.list_issue_statuses(team_id=team, team_name=team)
+        statuses = await self.list_issue_statuses(team_id=team)
         for s in statuses:
             if s.get("name", "").lower() == name.lower():
                 return s
@@ -1020,8 +1037,18 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         return await self._get_node(q, "initiative", {"id": id})
 
     async def list_issue_labels(
-        self, team: str | None = None, query: str | None = None, limit: int = 100
+        self,
+        team: str | None = None,
+        query: str | None = None,
+        limit: int = 100,
+        *,
+        include_workspace: bool = False,
     ) -> list[dict[str, Any]]:
+        """List issue labels, optionally for one team.
+
+        ``include_workspace`` adds workspace-level labels (which belong to no
+        team) to a team's own: both can be applied to that team's issues.
+        """
         q = """
         query IssueLabels($first: Int, $filter: IssueLabelFilter) {
           issueLabels(first: $first, filter: $filter) {
@@ -1031,7 +1058,9 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         """
         variables: dict[str, Any] = {"first": limit}
         f: dict[str, Any] = {}
-        if team:
+        if team and include_workspace:
+            f["or"] = [{"team": self._team_filter(team)}, {"team": {"null": True}}]
+        elif team:
             f["team"] = self._team_filter(team)
         if query:
             f["name"] = {"contains": query}

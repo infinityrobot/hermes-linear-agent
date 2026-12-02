@@ -32,3 +32,13 @@ class _PlatformRegistrationContext:
 @pytest.fixture(scope="session", autouse=True)
 def _register_standalone_platform():
     register(_PlatformRegistrationContext())
+
+
+@pytest.fixture(autouse=True)
+def _isolated_adapter_registry():
+    """Each test starts with no connected adapters or session bindings."""
+    from hermes_linear_agent.registry import clear_adapters
+
+    clear_adapters()
+    yield
+    clear_adapters()

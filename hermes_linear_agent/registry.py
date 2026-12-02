@@ -80,11 +80,16 @@ def bind_session(chat_id: str, adapter: LinearAgentAdapter) -> None:
             _sessions.popitem(last=False)
 
 
+def current_linear_session_id() -> str:
+    """The Linear agent session this turn belongs to, or ``""`` outside a Linear turn."""
+    if get_session_env is None or get_session_env("HERMES_SESSION_PLATFORM") != PLATFORM:
+        return ""
+    return get_session_env("HERMES_SESSION_CHAT_ID")
+
+
 def _current_session_adapter() -> LinearAgentAdapter | None:
     """The adapter that received the Linear session this turn belongs to, if any."""
-    if get_session_env is None or get_session_env("HERMES_SESSION_PLATFORM") != PLATFORM:
-        return None
-    chat_id = get_session_env("HERMES_SESSION_CHAT_ID")
+    chat_id = current_linear_session_id()
     with _lock:
         return _sessions.get(chat_id) if chat_id else None
 
