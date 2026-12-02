@@ -287,7 +287,7 @@ class LinearGraphQLClient:
 mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {
   issueUpdate(id: $id, input: $input) {
     success
-    issue { id identifier title }
+    issue { id identifier title url }
   }
 }
 """,
@@ -373,7 +373,7 @@ mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
 mutation IssueCreate($input: IssueCreateInput!) {
   issueCreate(input: $input) {
     success
-    issue { id identifier title }
+    issue { id identifier title url }
   }
 }
 """,
@@ -852,8 +852,8 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         q = """
         query Issue($id: String!) {
           issue(id: $id) {
-            id identifier title description state { id name type } assignee { id name } team { id key name }
-            delegate { id } priority project { id name } dueDate createdAt updatedAt
+            id identifier title url description state { id name type } assignee { id name } team { id key name }
+            delegate { id name displayName email } priority project { id name } dueDate createdAt updatedAt
           }
         }
         """

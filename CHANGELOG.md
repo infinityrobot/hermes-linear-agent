@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented here.
 
+## Unreleased
+
+### Fixed
+
+- Enforce delegation semantics in the issue-update handler: pre-read the human Assignee, require an explicit owner for unassigned issues, mutate Delegate without changing ownership unless an Assignee change is explicitly supplied, and post-read both fields before reporting success.
+- Clarify in the issue-update tool schema that delegating work to an agent changes `delegate`/`delegateId`, not the human assignee, unless reassignment is explicitly requested.
+- Return the delegate's name, display name, and email from issue reads so callers can verify Assignee and Delegate after a delegation mutation.
+- Treat “create me a ticket” / “create a ticket for me” as explicit Assignee intent in the create-issue tool contract, and return newly created issue identifiers as clickable Linear links.
+
 ## 0.4.2 — 2026-07-29
 
 ### Fixed

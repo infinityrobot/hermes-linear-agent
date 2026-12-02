@@ -241,8 +241,10 @@ class _CaptureVariablesClient(LinearGraphQLClient):
     def __init__(self):
         super().__init__("token")
         self.variables = []
+        self.queries = []
 
     async def execute(self, query, variables=None):
+        self.queries.append(query)
         self.variables.append(variables or {})
         return {}
 
@@ -259,6 +261,17 @@ async def test_team_filter_builds_key_and_id_filters():
     # Projects are many-to-many with teams: ProjectFilter has accessibleTeams
     # (TeamCollectionFilter), not a singular team key.
     assert client.variables[-1]["filter"]["accessibleTeams"] == {"some": {"id": {"eq": team_id}}}
+
+
+@pytest.mark.asyncio
+async def test_get_issue_exposes_assignee_and_delegate_identity_for_verification():
+    client = _CaptureVariablesClient()
+
+    await client.get_issue("ENG-1")
+
+    query = client.queries[-1]
+    assert "assignee { id name }" in query
+    assert "delegate { id name displayName email }" in query
 
 
 def test_all_tools_registered():
@@ -301,6 +314,22 @@ def test_all_tools_registered():
         # And the module-level name must exist for direct callers.
         assert callable(getattr(t, name)), f"{name} missing from module"
 
+    update_schema = next(
+        schema for handler, schema, _emoji in t._TOOLS if handler.__name__ == "linear_agent_update_issue"
+    )
+    assert "preserve its human assignee" in update_schema["description"]
+    assert "verify both Assignee and Delegate" in update_schema["description"]
+    assert "If no human assignee exists" in update_schema["description"]
+    assert "For a delegation-only request" in update_schema["parameters"]["properties"]["input"]["description"]
+
+    create_schema = next(
+        schema for handler, schema, _emoji in t._TOOLS if handler.__name__ == "linear_agent_create_issue"
+    )
+    assert "create me a ticket" in create_schema["description"]
+    assert "set that person as Assignee" in create_schema["description"]
+    assert "do not pass the literal friendly value 'me'" in create_schema["description"]
+    assert "clickable Markdown link" in create_schema["description"]
+
 
 # ---------------------------------------------------------------------------
 # State-name auto-resolution (mirrors mcp_linear_save_issue ergonomics)
@@ -326,7 +355,12 @@ class _FakeStateResolvingClient(LinearGraphQLClient):
 
     async def create_issue(self, input_data, *, mutation_policy=None):
         self.calls.append(("create_issue", input_data))
-        return {"id": "issue-new", "identifier": "PLAT-9"}
+        return {
+            "id": "issue-new",
+            "identifier": "PLAT-9",
+            "title": "New",
+            "url": "https://linear.app/acme/issue/PLAT-9",
+        }
 
 
 def _adapter_with_state_client():
@@ -395,7 +429,7 @@ async def test_create_issue_resolves_state_name_using_team_id():
         team_id="team-1", input={"title": "New", "teamId": "team-1", "state": "Done"}
     )
 
-    assert "✅ Created PLAT-9" in result
+    assert "✅ Created [PLAT-9 — New](https://linear.app/acme/issue/PLAT-9)" in result
     create_call = [c for c in client.calls if c[0] == "create_issue"][0]
     assert create_call[1]["stateId"] == "state-done"
     assert "state" not in create_call[1]
@@ -604,7 +638,7 @@ async def test_create_issue_resolves_priority_name():
         team_id="team-1", input={"title": "New", "teamId": "team-1", "priority": "urgent"}
     )
 
-    assert "✅ Created PLAT-9" in result
+    assert "✅ Created [PLAT-9 — New](https://linear.app/acme/issue/PLAT-9)" in result
     create_call = [c for c in client.calls if c[0] == "create_issue"][0]
     assert create_call[1]["priority"] == 1
 
@@ -706,6 +740,8 @@ class _FakeRefClient(LinearGraphQLClient):
 
     def __init__(self):
         self.calls = []
+        self.assignee = None
+        self.delegate = None
         self.relations_result = {"relations": [], "inverseRelations": []}
         self.relation_error_targets = set()
         self.users = [
@@ -723,7 +759,13 @@ class _FakeRefClient(LinearGraphQLClient):
 
     async def get_issue(self, id):
         self.calls.append(("get_issue", id))
-        return {"id": id, "team": {"id": "team-1"}, "project": {"id": "proj-1"}}
+        return {
+            "id": id,
+            "team": {"id": "team-1"},
+            "project": {"id": "proj-1"},
+            "assignee": self.assignee,
+            "delegate": self.delegate,
+        }
 
     async def get_issue_status(self, name, team=None):
         self.calls.append(("get_issue_status", name, team))
@@ -755,6 +797,16 @@ class _FakeRefClient(LinearGraphQLClient):
 
     async def update_issue(self, issue_id, input_data, *, mutation_policy=None):
         self.calls.append(("update_issue", issue_id, dict(input_data)))
+        if "assigneeId" in input_data:
+            self.assignee = next(
+                (user for user in self.users if user["id"] == input_data["assigneeId"]),
+                None,
+            )
+        if "delegateId" in input_data:
+            self.delegate = next(
+                (user for user in self.users if user["id"] == input_data["delegateId"]),
+                None,
+            )
         return {"id": issue_id}
 
     async def create_issue(self, input_data, *, mutation_policy=None):
@@ -789,6 +841,129 @@ def _adapter_with_ref_client(app_user_id="user-agent"):
     return adapter
 
 
+class _FakeDelegationClient(LinearGraphQLClient):
+    def __init__(self, *, assignee=None, mutate_assignee=False):
+        self.calls = []
+        self.assignee = assignee
+        self.delegate = None
+        self.mutate_assignee = mutate_assignee
+        self.users = [
+            {
+                "id": "user-cursor",
+                "name": "Cursor",
+                "displayName": "cursor",
+                "email": "cursor@x.com",
+            },
+            {
+                "id": "user-alice",
+                "name": "Alice",
+                "displayName": "alice",
+                "email": "alice@x.com",
+            },
+        ]
+
+    async def get_issue(self, issue_id):
+        self.calls.append(("get_issue", issue_id))
+        return {
+            "id": issue_id,
+            "team": {"id": "team-1"},
+            "assignee": self.assignee,
+            "delegate": self.delegate,
+        }
+
+    async def list_users(self, query=None, limit=50):
+        self.calls.append(("list_users",))
+        return self.users
+
+    async def update_issue(self, issue_id, input_data, *, mutation_policy=None):
+        self.calls.append(("update_issue", issue_id, dict(input_data)))
+        if "assigneeId" in input_data:
+            self.assignee = {
+                "id": input_data["assigneeId"],
+                "name": "Alice" if input_data["assigneeId"] == "user-alice" else "Assigned owner",
+            }
+        if "delegateId" in input_data:
+            self.delegate = {"id": input_data["delegateId"], "name": "Cursor"}
+        if self.mutate_assignee:
+            self.assignee = {"id": "user-wrong", "name": "Wrong owner"}
+        return {"id": issue_id}
+
+
+def _adapter_with_delegation_client(*, assignee=None, mutate_assignee=False):
+    adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
+    adapter._client = _FakeDelegationClient(assignee=assignee, mutate_assignee=mutate_assignee)
+    adapter._mutation_policy = None
+    adapter._app_user_id = "user-agent"
+    set_active_adapter(adapter)
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_delegation_only_preserves_and_verifies_human_assignee():
+    from hermes_linear_agent import tools as t
+
+    adapter = _adapter_with_delegation_client(assignee={"id": "user-alice", "name": "Alice"})
+    client = adapter._client
+
+    result = await t.linear_agent_update_issue(issue_id="ENG-1", input={"delegate": "Cursor"})
+
+    assert "Verified Assignee Alice; Delegate Cursor" in result
+    assert [call for call in client.calls if call[0] == "update_issue"] == [
+        ("update_issue", "ENG-1", {"delegateId": "user-cursor"})
+    ]
+    assert len([call for call in client.calls if call[0] == "get_issue"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_delegation_only_stops_when_human_assignee_is_missing():
+    from hermes_linear_agent import tools as t
+
+    adapter = _adapter_with_delegation_client(assignee=None)
+    client = adapter._client
+
+    result = await t.linear_agent_update_issue(issue_id="ENG-1", input={"delegate": "Cursor"})
+
+    assert "issue has no human Assignee" in result
+    assert not any(call[0] == "update_issue" for call in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_delegation_accepts_explicit_human_assignee_when_issue_is_unassigned():
+    from hermes_linear_agent import tools as t
+
+    adapter = _adapter_with_delegation_client(assignee=None)
+    client = adapter._client
+
+    result = await t.linear_agent_update_issue(
+        issue_id="ENG-1",
+        input={"assignee": "Alice", "delegate": "Cursor"},
+    )
+
+    assert "Verified Assignee Alice; Delegate Cursor" in result
+    assert [call for call in client.calls if call[0] == "update_issue"] == [
+        (
+            "update_issue",
+            "ENG-1",
+            {"assigneeId": "user-alice", "delegateId": "user-cursor"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delegation_reports_post_update_verification_mismatch():
+    from hermes_linear_agent import tools as t
+
+    _adapter_with_delegation_client(
+        assignee={"id": "user-alice", "name": "Alice"},
+        mutate_assignee=True,
+    )
+
+    result = await t.linear_agent_update_issue(issue_id="ENG-1", input={"delegate": "Cursor"})
+
+    assert "Delegation verification failed" in result
+    assert "Wrong owner" in result
+
+
 @pytest.mark.asyncio
 async def test_update_issue_resolves_all_friendly_references():
     from hermes_linear_agent import tools as t
@@ -818,8 +993,8 @@ async def test_update_issue_resolves_all_friendly_references():
         "projectMilestoneId": "ms-1",
         "delegateId": "user-bob",
     }
-    # Single shared issue fetch for team/project scoping.
-    assert len([c for c in client.calls if c[0] == "get_issue"]) == 1
+    # One pre-read supplies team/project scope and captures ownership; one post-read verifies delegation.
+    assert len([c for c in client.calls if c[0] == "get_issue"]) == 2
     # Labels were team-scoped from the fetched issue.
     assert ("list_issue_labels", "team-1") in client.calls
 
