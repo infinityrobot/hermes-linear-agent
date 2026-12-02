@@ -18,6 +18,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
+- Read `LINEAR_AGENT_*` settings through Hermes' profile secret scope (`agent.secret_scope.get_secret`, published plugin API) instead of `os.environ`. Under the multiplexing gateway a named profile's `.env` is never in `os.environ`, so the adapter saw the default profile's environment: it was never env-enabled, failed config validation with client credentials, and rejected every delivery as `Webhook secret not configured`. Unscoped reads (single-profile gateways, the default profile, the OAuth CLI, out-of-process cron, older Hermes without `agent.secret_scope`) still read `os.environ`, so behavior outside multiplexing is unchanged. README documents multi-profile hosts and the allowlist/app-user-ID pitfall.
 - Enforce delegation semantics in the issue-update handler: pre-read the human Assignee, require an explicit owner for unassigned issues, mutate Delegate without changing ownership unless an Assignee change is explicitly supplied, and post-read both fields before reporting success.
 - Clarify in the issue-update tool schema that delegating work to an agent changes `delegate`/`delegateId`, not the human assignee, unless reassignment is explicitly requested.
 - Return the delegate's name, display name, and email from issue reads so callers can verify Assignee and Delegate after a delegation mutation.
