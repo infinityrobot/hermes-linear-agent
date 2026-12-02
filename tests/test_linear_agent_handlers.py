@@ -438,7 +438,7 @@ async def test_create_issue_resolves_state_name_using_team_id():
 
 
 @pytest.mark.asyncio
-async def test_set_session_links_normalizes_and_sends():
+async def test_set_session_links_normalizes_and_sends(monkeypatch):
     from hermes_linear_agent import tools as t
 
     class _FakeLinksClient(LinearGraphQLClient):
@@ -454,6 +454,7 @@ async def test_set_session_links_normalizes_and_sends():
     adapter._mutation_policy = None
     set_active_adapter(adapter)
 
+    _linear_turn(monkeypatch, "session-1")
     result = await t.linear_agent_set_session_links(
         agent_session_id="session-1",
         links=[
@@ -470,11 +471,19 @@ async def test_set_session_links_normalizes_and_sends():
         {"label": "https://dash.example.com", "url": "https://dash.example.com"},
     ]
 
-    missing = await t.linear_agent_set_session_links(links=["https://x.example"])
-    assert "missing agent_session_id" in missing
+    # The session defaults to this turn's own; another session is refused.
+    defaulted = await t.linear_agent_set_session_links(links=["https://x.example"])
+    assert "✅" in defaulted and adapter._client.calls[-1][0] == "session-1"
+    foreign = await t.linear_agent_set_session_links(agent_session_id="other", links=["https://x.example"])
+    assert "own Linear session" in foreign
 
-    empty = await t.linear_agent_set_session_links(agent_session_id="s", links=[{"label": "no url"}])
+    empty = await t.linear_agent_set_session_links(links=[{"label": "no url"}])
     assert "provide links" in empty
+
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM")
+    outside = await t.linear_agent_set_session_links(agent_session_id="session-1", links=["https://x.example"])
+    assert "only available inside a Linear agent session" in outside
+    assert len(adapter._client.calls) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -491,6 +500,12 @@ class _FakePlanClient(LinearGraphQLClient):
         return {"id": agent_session_id}
 
 
+def _linear_turn(monkeypatch, session_id):
+    """Run as Hermes does inside a Linear agent session's turn."""
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "linear_agent")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", session_id)
+
+
 def _adapter_with_plan_client():
     adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
     adapter._client = _FakePlanClient()
@@ -500,9 +515,10 @@ def _adapter_with_plan_client():
 
 
 @pytest.mark.asyncio
-async def test_update_plan_normalizes_strings_and_status_variants():
+async def test_update_plan_normalizes_strings_and_status_variants(monkeypatch):
     from hermes_linear_agent import tools as t
 
+    _linear_turn(monkeypatch, "session-1")
     adapter = _adapter_with_plan_client()
     client = adapter._client
 
@@ -531,19 +547,24 @@ async def test_update_plan_normalizes_strings_and_status_variants():
 
 
 @pytest.mark.asyncio
-async def test_update_plan_accepts_session_id_and_id_aliases():
+async def test_update_plan_accepts_session_id_and_id_aliases_for_its_own_session(monkeypatch):
     from hermes_linear_agent import tools as t
 
+    _linear_turn(monkeypatch, "sess-a")
     adapter = _adapter_with_plan_client()
     await t.linear_agent_update_plan(session_id="sess-a", plan=["step"])
-    await t.linear_agent_update_plan(id="sess-b", plan=["step"])
-    assert [c[0] for c in adapter._client.calls] == ["sess-a", "sess-b"]
+    await t.linear_agent_update_plan(id="sess-a", plan=["step"])
+    await t.linear_agent_update_plan(plan=["step"])
+    foreign = await t.linear_agent_update_plan(id="sess-b", plan=["step"])
+    assert "own Linear session" in foreign
+    assert [c[0] for c in adapter._client.calls] == ["sess-a", "sess-a", "sess-a"]
 
 
 @pytest.mark.asyncio
-async def test_update_plan_rejects_unknown_status():
+async def test_update_plan_rejects_unknown_status(monkeypatch):
     from hermes_linear_agent import tools as t
 
+    _linear_turn(monkeypatch, "session-1")
     adapter = _adapter_with_plan_client()
     result = await t.linear_agent_update_plan(
         agent_session_id="session-1",
@@ -556,13 +577,15 @@ async def test_update_plan_rejects_unknown_status():
 
 
 @pytest.mark.asyncio
-async def test_update_plan_requires_session_id_and_plan():
+async def test_update_plan_requires_a_linear_turn_and_plan(monkeypatch):
     from hermes_linear_agent import tools as t
 
     adapter = _adapter_with_plan_client()
 
-    missing_id = await t.linear_agent_update_plan(plan=["step"])
-    assert "missing agent_session_id" in missing_id
+    outside = await t.linear_agent_update_plan(agent_session_id="session-1", plan=["step"])
+    assert "only available inside a Linear agent session" in outside
+
+    _linear_turn(monkeypatch, "session-1")
 
     missing_plan = await t.linear_agent_update_plan(agent_session_id="session-1")
     assert "missing plan" in missing_plan
@@ -783,8 +806,9 @@ class _FakeRefClient(LinearGraphQLClient):
         self.calls.append(("list_teams",))
         return self.teams
 
-    async def list_issue_labels(self, team=None, query=None, limit=100):
+    async def list_issue_labels(self, team=None, query=None, limit=100, *, include_workspace=False):
         self.calls.append(("list_issue_labels", team))
+        self.label_lookups_include_workspace = include_workspace
         return self.labels
 
     async def list_cycles(self, team=None, limit=50):
@@ -1161,7 +1185,7 @@ async def test_update_issue_relation_partial_failure_is_reported_not_fatal():
         issue_id="ENG-1",
         input={"blocks": ["ENG-2", "ENG-4"], "title": "still updates"},
     )
-    assert "✅ Updated ENG-1" in result
+    assert "⚠️ Partly updated ENG-1" in result
     assert "failed to blocks ENG-2" in result
     assert "blocks ENG-4" in result
     # The main update still ran despite a relation failure.
@@ -1487,3 +1511,87 @@ async def test_create_comment_parent_routing():
     r3 = await t.linear_agent_create_comment(issue_id="ENG-1", body="hi")
     assert "✅ Comment added to ENG-1" in r3
     assert client.calls[-1] == ("create_comment", "ENG-1", "hi", None, None)
+
+
+# ---------------------------------------------------------------------------
+# Hermes calls handler(arguments, **context): the context kwargs (task_id,
+# session_id, ...) describe the Hermes turn and must never be read as Linear
+# identifiers.
+# ---------------------------------------------------------------------------
+
+_HERMES_CONTEXT = {
+    "task_id": "hermes-task-1",
+    "session_id": "hermes-session-1",
+    "conversation_id": "hermes-conversation-1",
+    "user_task": "do the thing",
+}
+
+
+@pytest.mark.asyncio
+async def test_update_issue_ignores_hermes_context_kwargs():
+    from hermes_linear_agent import tools as t
+
+    adapter = _adapter_with_state_client()
+    result = await t.linear_agent_update_issue({"id": "PLAT-1", "input": {"state": "Done"}}, **_HERMES_CONTEXT)
+
+    assert "✅ Updated PLAT-1" in result
+    assert ("get_issue", "PLAT-1") in adapter._client.calls
+    assert all("hermes-task-1" not in str(call) for call in adapter._client.calls)
+
+
+@pytest.mark.asyncio
+async def test_project_comment_is_not_blocked_by_hermes_context_kwargs():
+    from hermes_linear_agent import tools as t
+
+    class _CommentClient(LinearGraphQLClient):
+        def __init__(self):
+            self.calls = []
+
+        async def create_comment(self, issue_id, body, *, parent_id=None, extra_input=None, mutation_policy=None):
+            self.calls.append((issue_id, body, extra_input))
+            return {"id": "comment-1"}
+
+    adapter = LinearAgentAdapter.__new__(LinearAgentAdapter)
+    adapter._client = _CommentClient()
+    adapter._mutation_policy = {"create_comments": True}
+    set_active_adapter(adapter)
+
+    result = await t.linear_agent_create_comment({"project_id": "P1", "body": "hi"}, **_HERMES_CONTEXT)
+
+    assert "✅ Comment added to P1" in result
+    assert adapter._client.calls == [(None, "hi", {"projectId": "P1"})]
+
+
+@pytest.mark.asyncio
+async def test_update_issue_reports_failure_when_no_write_landed():
+    from hermes_linear_agent import tools as t
+
+    adapter = _adapter_with_ref_client()
+
+    async def refuse(*_args, **_kwargs):
+        raise LinearApiError("Issue updates are disabled by mutation_policy (enable 'update_issues')")
+
+    adapter._client.create_issue_relation = refuse
+    result = await t.linear_agent_update_issue(issue_id="ENG-1", input={"blocks": ["ENG-2"]})
+
+    assert result.startswith("❌ No changes applied to ENG-1")
+    assert "disabled by mutation_policy" in result
+
+
+@pytest.mark.asyncio
+async def test_update_issue_flags_a_partial_relation_failure():
+    from hermes_linear_agent import tools as t
+
+    adapter = _adapter_with_ref_client()
+    original = adapter._client.create_issue_relation
+
+    async def refuse_eng3(source, target, rel_type, **kwargs):
+        if "ENG-3" in (source, target):
+            raise LinearApiError("ENG-3 not found")
+        return await original(source, target, rel_type, **kwargs)
+
+    adapter._client.create_issue_relation = refuse_eng3
+    result = await t.linear_agent_update_issue(issue_id="ENG-1", input={"blocks": ["ENG-2"], "blockedBy": ["ENG-3"]})
+
+    assert result.startswith("⚠️ Partly updated ENG-1")
+    assert "failed to" in result

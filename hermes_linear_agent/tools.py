@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from .client import _UUID_RE
-from .registry import get_active_adapter
+from .registry import current_linear_session_id, get_active_adapter
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +31,34 @@ _ATTRIBUTION = "Linear history will show the agent as author."
 
 
 def _merge_tool_args(args, kwargs):
-    """Accept the tool call as a positional dict (registry) or kwargs."""
+    """Return the model's tool arguments.
+
+    Hermes calls ``handler(arguments, **context)``: the positional dict is the
+    model's call, and the keyword arguments (``task_id``, ``session_id``,
+    ``conversation_id``, ``user_task``, ...) describe the Hermes turn. They are
+    never Linear identifiers, so they must not be read as tool arguments: an
+    ``issue_id``/``task_id`` alias lookup would otherwise pick up the Hermes
+    task id. Keyword-only calls (direct callers) pass their arguments as kwargs.
+    """
     if args and isinstance(args[0], dict):
-        kwargs.update(args[0])
-    return kwargs
+        return dict(args[0])
+    return dict(kwargs)
+
+
+def _own_session_id(kwargs: Mapping[str, Any], tool: str) -> tuple[str, str | None]:
+    """Resolve the agent session a session-scoped write targets: this turn's own.
+
+    Session writes (plan, links) are not gated by ``mutation_policy``, so they
+    may only touch the Linear session the current turn belongs to.
+    Returns ``(session_id, error)``.
+    """
+    current = current_linear_session_id()
+    requested = str(_first(kwargs, "agent_session_id", "session_id", "id") or "").strip()
+    if not current:
+        return "", f"❌ {tool}: only available inside a Linear agent session"
+    if requested and requested != current:
+        return "", f"❌ {tool}: can only update this turn's own Linear session ({current}), not {requested}"
+    return current, None
 
 
 def _input_from_kwargs(kwargs, exclude_keys):
@@ -230,7 +254,9 @@ async def _resolve_issue_references(
                 items = [str(val)] if val else []
             label_ids: list[str] = []
             need_lookup = any(not _looks_like_uuid(x) for x in items)
-            catalog = await client.list_issue_labels(team=team_id, limit=250) if need_lookup else []
+            catalog = (
+                await client.list_issue_labels(team=team_id, limit=250, include_workspace=True) if need_lookup else []
+            )
             for item in items:
                 if _looks_like_uuid(item):
                     label_ids.append(str(item))
@@ -651,7 +677,12 @@ async def linear_agent_update_issue(*args, **kwargs) -> str:
             await client.update_issue(issue_id, input_data, mutation_policy=policy)
             applied = f" ({_applied_summary(input_data)})"
         rel_results = await _apply_issue_relations(client, issue_id, rel, policy) if rel else []
-        msg = f"✅ Updated {issue_id}{applied}. {_ATTRIBUTION}"
+        rel_failed = [r for r in rel_results if r.startswith("failed to ")]
+        if rel_failed and not input_data and len(rel_failed) == len(rel_results):
+            # Nothing was written: don't report success the model may relay as done.
+            return f"❌ No changes applied to {issue_id}. Relations/links: " + "; ".join(rel_failed) + "."
+        status = "⚠️ Partly updated" if rel_failed else "✅ Updated"
+        msg = f"{status} {issue_id}{applied}. {_ATTRIBUTION}"
         if delegate_target_requested:
             issue_after = await client.get_issue(issue_id)
             assignee_after = (issue_after or {}).get("assignee") or {}
@@ -985,10 +1016,10 @@ async def linear_agent_set_session_links(*args, **kwargs) -> str:
     marked unresponsive during long work.
     """
     kwargs = _merge_tool_args(args, kwargs)
-    session_id = _first(kwargs, "agent_session_id", "session_id", "id")
+    session_id, error = _own_session_id(kwargs, "linear_agent_set_session_links")
+    if error:
+        return error
     links = kwargs.get("links") or kwargs.get("urls")
-    if not session_id:
-        return "❌ linear_agent_set_session_links: missing agent_session_id (shown in your session prompt)"
     if isinstance(links, (str, dict)):
         links = [links]
     normalized = []
@@ -1048,10 +1079,10 @@ async def linear_agent_update_plan(*args, **kwargs) -> str:
     current status.
     """
     kwargs = _merge_tool_args(args, kwargs)
-    session_id = _first(kwargs, "agent_session_id", "session_id", "id")
+    session_id, error = _own_session_id(kwargs, "linear_agent_update_plan")
+    if error:
+        return error
     plan = kwargs.get("plan")
-    if not session_id:
-        return "❌ linear_agent_update_plan: missing agent_session_id (shown in your session prompt)"
     if plan is None:
         return "❌ linear_agent_update_plan: missing plan (array of steps)"
     if isinstance(plan, (str, dict)):
