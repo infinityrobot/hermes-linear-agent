@@ -39,6 +39,9 @@ dev = [
   "pytest>=8",
   "pytest-asyncio>=0.24",
   "ruff>=0.9",
+  # tests/test_plugin_contract.py parses plugin.yaml. Hermes ships PyYAML, but the
+  # test environment must not lean on a transitive dependency of the host.
+  "PyYAML>=6",
 ]
 
 [tool.setuptools.packages.find]
