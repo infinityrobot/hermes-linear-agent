@@ -6,6 +6,8 @@ This is an independent third-party plugin: it does not patch or vendor the Herme
 
 ## Install
 
+Requires **Python 3.14**, matching the host: hermes-agent's `uv.lock` resolves its dependencies only for `python_full_version >= '3.14'`, so an older interpreter gets a Hermes with no dependencies installed. If `hermes --version` reports an older Python, run `hermes update` first.
+
 From Git (recommended):
 
 ```bash

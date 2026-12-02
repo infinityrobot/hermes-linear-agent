@@ -13,6 +13,8 @@ All notable changes to this project will be documented here.
 - Track partial source-thread mirroring in-process so a retry does not repeat already-created canonical response activities; crash-time ambiguity still needs operator reconciliation.
 - Declare the 58 registered tools as `provides_tools` and pin the host contract with `requires_hermes: ">=0.21.4"`, so `hermes plugins validate` passes and a Git install refuses too old a Hermes at load instead of failing mid-session. Entry-point installs read distribution metadata only and are not gated by the floor; documented in the README.
 - Stop importing `utils.is_truthy_value` in the shipped adapter — that module is not published plugin API, so the import would break on any release that moves it. An identical local helper replaces it.
+- Require Python 3.14, tracking the host. hermes-agent's `uv.lock` declares `supported-markers = ["python_full_version >= '3.14'"]` and all 47 of its dependencies carry that marker, so below 3.14 Hermes installs with no dependencies at all. The CI matrix drops to 3.14 for the same reason: on 3.11–3.13 it was not testing the plugin, it was failing to import the host.
+- Install the host in CI through uv with the host's own resolver overrides. hermes-agent pins `Pillow==13.0.0` while its own `browser-harness==0.1.13` pins `pillow==12.3.0`, so `pip install -e ../hermes-agent` is unresolvable on any interpreter; its `[tool.uv] override-dependencies` are what reconcile the two, and neither pip nor `uv pip install <path>` reads a target's `[tool.uv]`. CI now derives those overrides from the cloned host so an upstream change to the pins carries over instead of going stale.
 
 ### Fixed
 
