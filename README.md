@@ -21,6 +21,8 @@ hermes plugins enable linear-agent
 
 Hermes itself is not distributed as a wheel and must not be added as a pip dependency. The Git installation path above is recommended for normal Hermes installations; the wheel path is intended for managed or development environments that already contain Hermes.
 
+The two paths differ in one way worth knowing. A Git install is a directory plugin, so Hermes reads `plugin.yaml` and enforces its `requires_hermes` floor — too old a host is refused at load with a stated reason. A pip install is discovered through the `hermes_agent.plugins` entry point, and entry-point manifests are built from distribution metadata only: `plugin.yaml` is never read, so the version floor does not gate there. The plugin builds on published plugin API (`gateway.config`, `gateway.platforms.base`, `gateway.platforms.helpers`, `tools.clarify_gateway`), but on the pip path an unsupported host surfaces as an import error rather than a clear refusal. Prefer the Git install unless you are pinning both sides yourself.
+
 Then verify discovery and run the platform setup wizard:
 
 ```bash

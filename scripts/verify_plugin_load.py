@@ -6,6 +6,14 @@ from __future__ import annotations
 import json
 
 from gateway.platform_registry import platform_registry
+
+# `get_plugin_manager` is not published plugin API, so `hermes plugins validate`
+# reports it as a private-import warning. It is kept deliberately: this script
+# is CI-only (setuptools ships `hermes_linear_agent*` alone, so `scripts/` never
+# reaches an installed copy), and the public `hermes plugins list --json` record
+# carries only name/version/status/source and cannot assert the registered tool
+# count or a load error. Drop this import for the CLI the moment that record
+# grows those fields.
 from hermes_cli.plugins import get_plugin_manager
 from tools.registry import registry
 

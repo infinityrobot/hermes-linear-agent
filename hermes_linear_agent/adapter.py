@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from utils import is_truthy_value as _boolish
-
 try:
     from aiohttp import web
 
@@ -105,6 +103,23 @@ MAX_MESSAGE_LENGTH = 40_000
 
 def _str_env(name: str) -> str:
     return os.getenv(name, "").strip()
+
+
+_TRUTHY_STRINGS = frozenset({"1", "true", "yes", "on"})
+
+
+def _boolish(value: Any, default: bool = False) -> bool:
+    """Coerce bool-ish config values, mirroring Hermes' shared truthy set.
+
+    Kept local rather than imported from ``utils``: that module is not part of
+    the published plugin API, so the import would break on any release that
+    moves it.
+    """
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUTHY_STRINGS
+    return bool(value)
 
 
 def _first_secret(extra: dict[str, Any], key: str, env_name: str) -> str:

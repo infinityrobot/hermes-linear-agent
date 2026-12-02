@@ -11,6 +11,8 @@ All notable changes to this project will be documented here.
 - Accept signed deliveries through a profile-local SQLite receipt before doing potentially slow session work. Replay pending or pre-effect receipts; quarantine ambiguous in-progress work after a crash rather than promising exactly-once writes.
 - Preserve stored OAuth scopes during migration and the existing full default scopes for fresh installs; select the token grant explicitly, and send native select options in Agent Activity signal metadata.
 - Track partial source-thread mirroring in-process so a retry does not repeat already-created canonical response activities; crash-time ambiguity still needs operator reconciliation.
+- Declare the 58 registered tools as `provides_tools` and pin the host contract with `requires_hermes: ">=0.21.4"`, so `hermes plugins validate` passes and a Git install refuses too old a Hermes at load instead of failing mid-session. Entry-point installs read distribution metadata only and are not gated by the floor; documented in the README.
+- Stop importing `utils.is_truthy_value` in the shipped adapter — that module is not published plugin API, so the import would break on any release that moves it. An identical local helper replaces it.
 
 ### Fixed
 

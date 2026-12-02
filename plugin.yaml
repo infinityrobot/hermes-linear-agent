@@ -4,6 +4,75 @@ version: 0.4.2
 description: Linear Agent Session platform and attributed Linear tools for Hermes Agent.
 author: Ritchie
 kind: platform
+# The host side of the compatibility contract. The plugin builds on published
+# plugin API (gateway.config, gateway.platforms.base/helpers,
+# tools.clarify_gateway), but nothing pins the Hermes it loads into, so a stale
+# host would fail with an ImportError mid-session instead of a stated reason.
+# 0.21.4 is the version this release is verified against, not a guess.
+requires_hermes: ">=0.21.4"
+# Catalog admission requires declared capabilities to match what actually
+# registers. Declaring the toolset is also what asks discovery to import
+# tools.py in CLI/TUI processes, where the adapter is otherwise deferred and
+# the tools would never register at all.
+provides_tools:
+  - linear_agent_create_comment
+  - linear_agent_create_customer_need
+  - linear_agent_create_document
+  - linear_agent_create_issue
+  - linear_agent_create_issue_label
+  - linear_agent_create_milestone
+  - linear_agent_create_project
+  - linear_agent_create_project_update
+  - linear_agent_delete_attachment
+  - linear_agent_delete_comment
+  - linear_agent_delete_customer
+  - linear_agent_delete_customer_need
+  - linear_agent_delete_status_update
+  - linear_agent_get_agent_skill
+  - linear_agent_get_attachment
+  - linear_agent_get_customer
+  - linear_agent_get_document
+  - linear_agent_get_initiative
+  - linear_agent_get_issue
+  - linear_agent_get_issue_status
+  - linear_agent_get_milestone
+  - linear_agent_get_project
+  - linear_agent_get_release
+  - linear_agent_get_release_note
+  - linear_agent_get_status_update
+  - linear_agent_get_team
+  - linear_agent_get_user
+  - linear_agent_list_agent_skills
+  - linear_agent_list_attachments
+  - linear_agent_list_comments
+  - linear_agent_list_customers
+  - linear_agent_list_cycles
+  - linear_agent_list_documents
+  - linear_agent_list_initiatives
+  - linear_agent_list_issue_labels
+  - linear_agent_list_issue_statuses
+  - linear_agent_list_issues
+  - linear_agent_list_milestones
+  - linear_agent_list_project_labels
+  - linear_agent_list_projects
+  - linear_agent_list_release_notes
+  - linear_agent_list_release_pipelines
+  - linear_agent_list_releases
+  - linear_agent_list_status_updates
+  - linear_agent_list_teams
+  - linear_agent_list_users
+  - linear_agent_save_customer
+  - linear_agent_save_customer_need
+  - linear_agent_save_document
+  - linear_agent_save_initiative
+  - linear_agent_save_milestone
+  - linear_agent_save_release
+  - linear_agent_save_release_note
+  - linear_agent_save_status_update
+  - linear_agent_set_session_links
+  - linear_agent_update_issue
+  - linear_agent_update_plan
+  - linear_agent_update_project
 # Credentials are alternatives (a static access token OR OAuth client
 # credentials), so everything lives in optional_env; validate_config enforces
 # that at least one credential path is present at startup.
