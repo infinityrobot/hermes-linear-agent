@@ -23,6 +23,9 @@ def _python_files():
 #: breaks on any release that moves the module, and `hermes plugins validate`
 #: reports it as a catalog rule 9 violation.
 PUBLISHED_HERMES_MODULES = {
+    # Profile-scoped credential reads under the multiplexing gateway
+    # (plugin_api.json group 0; developer-guide/plugins/public-api.md).
+    "agent.secret_scope",
     "gateway.config",
     "gateway.platforms.base",
     "gateway.platforms.helpers",

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import time
 from pathlib import Path
@@ -38,6 +37,7 @@ except Exception as e:
 
 from .client import DEFAULT_LINEAR_GRAPHQL_URL, LinearGraphQLClient
 from .delivery_journal import DeliveryJournal
+from .env import scoped_env
 from .oauth import (
     DEFAULT_SCOPES,
     LINEAR_TOKEN_URL,
@@ -102,7 +102,8 @@ MAX_MESSAGE_LENGTH = 40_000
 
 
 def _str_env(name: str) -> str:
-    return os.getenv(name, "").strip()
+    """Read a ``LINEAR_AGENT_*`` setting for the active Hermes profile (see ``env.scoped_env``)."""
+    return scoped_env(name)
 
 
 _TRUTHY_STRINGS = frozenset({"1", "true", "yes", "on"})

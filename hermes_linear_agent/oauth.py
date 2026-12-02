@@ -35,6 +35,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
+from .env import scoped_env
+
 try:
     import aiohttp
 
@@ -778,11 +780,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", help="Hermes profile name; writes ~/.hermes/profiles/<profile>/.env")
     parser.add_argument("--env-path", type=Path, help="Explicit .env path to update")
     parser.add_argument("--auth-path", type=Path, help="Explicit auth.json path to update")
-    parser.add_argument("--client-id", default=os.getenv("LINEAR_AGENT_CLIENT_ID", ""))
-    parser.add_argument("--client-secret", default=os.getenv("LINEAR_AGENT_CLIENT_SECRET", ""))
-    parser.add_argument("--redirect-uri", default=os.getenv("LINEAR_AGENT_REDIRECT_URI", ""))
-    parser.add_argument("--scope", default=os.getenv("LINEAR_AGENT_OAUTH_SCOPES", ""))
-    parser.add_argument("--actor", default=os.getenv("LINEAR_AGENT_OAUTH_ACTOR", ""))
+    parser.add_argument("--client-id", default=scoped_env("LINEAR_AGENT_CLIENT_ID"))
+    parser.add_argument("--client-secret", default=scoped_env("LINEAR_AGENT_CLIENT_SECRET"))
+    parser.add_argument("--redirect-uri", default=scoped_env("LINEAR_AGENT_REDIRECT_URI"))
+    parser.add_argument("--scope", default=scoped_env("LINEAR_AGENT_OAUTH_SCOPES"))
+    parser.add_argument("--actor", default=scoped_env("LINEAR_AGENT_OAUTH_ACTOR"))
     parser.add_argument("--prompt-consent", action="store_true")
     parser.add_argument(
         "--client-credentials",
