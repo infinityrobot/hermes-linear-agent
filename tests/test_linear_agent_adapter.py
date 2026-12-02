@@ -58,7 +58,9 @@ class _FakeLinearClient:
         self.thought_ephemeral_flags.append(ephemeral)
         return {"id": "thought-1"}
 
-    async def create_response(self, agent_session_id, body, *, response_type="response", ephemeral=False, signal=None):
+    async def create_response(
+        self, agent_session_id, body, *, response_type="response", ephemeral=False, signal=None, signal_metadata=None
+    ):
         # Keyed by activity type so elicitation is distinguishable from a
         # normal response; the default keeps existing tuple assertions valid.
         self.calls.append((response_type, agent_session_id, body))
@@ -206,6 +208,7 @@ class _ActiveMutationAdapter:
 
 
 def _body(payload):
+    payload.setdefault("webhookTimestamp", int(time.time() * 1000))
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
@@ -267,6 +270,7 @@ def _prompted_payload(event_id="evt-2"):
         },
         "agentActivity": {
             "id": "activity-user-1",
+            "userId": "user-1",
             "body": "Can you check the test log too?",
             "actor": {"id": "user-1", "name": "Ada"},
         },
@@ -618,6 +622,7 @@ async def test_oauth_manager_refreshes_and_persists_rotated_tokens(monkeypatch):
             refresh_token="refresh-old",
             expires_at=1,
             persist_callback=persisted.append,
+            grant_type="refresh_token",
         )
     )
 
@@ -797,6 +802,7 @@ async def test_graphql_client_refreshes_after_401_and_retries(monkeypatch):
             refresh_token="refresh-old",
             access_token="access-old",
             expires_at=time.time() + 3600,
+            grant_type="refresh_token",
         )
     )
     session_factory = _FakeGraphQLSessionFactory(
@@ -1051,6 +1057,41 @@ async def test_stop_interrupt_key_matches_real_dispatch_session_key():
 
 
 @pytest.mark.asyncio
+async def test_stop_from_another_human_interrupts_actual_dispatch_key():
+    from hermes_linear_agent.webhook import extract_context
+
+    client = _FakeLinearClient()
+    adapter = _make_adapter(client=client, extra={"thread_sessions_per_user": True})
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_handler(event):
+        started.set()
+        await release.wait()
+
+    adapter.handle_message = blocking_handler
+    created = _prompted_payload(event_id="evt-running")
+    created["agentActivity"]["userId"] = "original-author"
+    headers = _headers(_body(created), "secret", delivery_id="evt-running")
+    context = extract_context(created, headers)
+    running = asyncio.create_task(adapter._dispatch_linear_message(context, "Run", created))
+    await asyncio.wait_for(started.wait(), 1)
+    actual_key = next(iter(adapter._agent_session_dispatch_keys["session-1"]))
+    adapter._active_sessions[actual_key] = asyncio.Event()
+
+    stopped = _stop_prompted_payload()
+    stopped["agentActivity"]["userId"] = "different-author"
+    stopped_raw = _body(stopped)
+    stop_headers = _headers(stopped_raw, "secret", delivery_id="evt-cross-author-stop")
+    assert adapter._session_key_for(extract_context(stopped, stop_headers)) != actual_key
+    reply, status = await adapter.handle_webhook(stop_headers, stopped_raw)
+    assert status == 200 and reply["status"] == "stopped"
+    assert adapter._active_sessions[actual_key].is_set()
+    release.set()
+    await running
+
+
+@pytest.mark.asyncio
 async def test_prompted_without_signal_still_dispatches():
     """Regression: a normal prompted follow-up (no signal) dispatches as usual."""
     fake_client = _FakeLinearClient()
@@ -1090,7 +1131,7 @@ async def test_scoped_lock_acquired_on_connect_and_released_on_disconnect(monkey
         released.append((scope, identity))
 
     monkeypatch.setattr(status_mod, "acquire_scoped_lock", fake_acquire)
-    monkeypatch.setattr(status_mod, "release_scoped_lock", fake_release)
+    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", fake_release)
 
     # Ephemeral port so the test never collides with a real gateway.
     adapter = _make_adapter(extra={"port": 0})
@@ -1139,7 +1180,7 @@ def _lock_free(monkeypatch):
     import gateway.status as status_mod
 
     monkeypatch.setattr(status_mod, "acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
-    monkeypatch.setattr(status_mod, "release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", lambda scope, identity: None)
 
 
 @pytest.mark.asyncio
@@ -1672,8 +1713,8 @@ async def test_no_allowlist_fails_closed_with_zero_side_effects():
     ):
         raw = _body(payload)
         response, status = await adapter.handle_webhook(_headers(raw, "secret", delivery_id=delivery), raw)
-        assert status == 403
-        assert response["error"] == "Unauthorized Linear user or team"
+        assert status == 200
+        assert response == {"status": "ignored", "reason": "unauthorized sender or team"}
 
     assert captured == []
     assert client.calls == []
@@ -1724,7 +1765,7 @@ async def test_team_narrowing_applies_even_over_gateway_grant():
 
     response, status = await adapter.handle_webhook(_headers(raw, "secret"), raw)
 
-    assert status == 403
+    assert status == 200
     assert fake_client.calls == []
 
 
@@ -1964,6 +2005,32 @@ async def test_reply_in_source_thread_is_mirrored_to_resolved_root_by_adapter():
     ]
 
 
+@pytest.mark.asyncio
+async def test_source_mirror_retry_does_not_duplicate_canonical_response():
+    class FlakyMirrorClient(_FakeLinearClient):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        async def create_comment(self, issue_id, body, *, parent_id=None, mutation_policy=None):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("temporary mirror outage")
+            return {"id": "mirrored-1"}
+
+    client = FlakyMirrorClient()
+    adapter = _make_adapter(
+        client=client, extra={"reply_in_source_thread": True, "mutation_policy": {"create_comments": True}}
+    )
+    adapter._source_thread_routes["session-1"] = ("issue-1", "root-1")
+    first = await adapter.send("session-1", "Final answer")
+    assert not first.success
+    second = await adapter.send("session-1", "Final answer")
+    assert second.success
+    assert client.attempts == 2
+    assert [call for call in client.calls if call[0] == "response"] == [("response", "session-1", "Final answer")]
+
+
 def test_register_routes_tools_through_plugin_context():
     """Tools re-register through ctx.register_tool so the plugin manager
     tracks them and the `linear_agent` toolset is discoverable in
@@ -2007,8 +2074,8 @@ async def test_config_allowlist_denies_unauthorized_team():
 
     response, status = await adapter.handle_webhook(_headers(raw, "secret"), raw)
 
-    assert status == 403
-    assert response["error"] == "Unauthorized Linear user or team"
+    assert status == 200
+    assert response == {"status": "ignored", "reason": "unauthorized sender or team"}
     assert captured == []
     assert fake_client.calls == []
 

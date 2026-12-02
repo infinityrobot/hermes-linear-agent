@@ -4,6 +4,14 @@ All notable changes to this project will be documented here.
 
 ## Unreleased
 
+### Changed
+
+- Validate literal GraphQL operations against a pinned Linear SDK schema in CI; update fields and results that changed in the published schema.
+- Authorize created and prompted deliveries using their respective human actor fields; require a fresh signed-body timestamp and reject missing identities.
+- Accept signed deliveries through a profile-local SQLite receipt before doing potentially slow session work. Replay pending or pre-effect receipts; quarantine ambiguous in-progress work after a crash rather than promising exactly-once writes.
+- Preserve stored OAuth scopes during migration and the existing full default scopes for fresh installs; select the token grant explicitly, and send native select options in Agent Activity signal metadata.
+- Track partial source-thread mirroring in-process so a retry does not repeat already-created canonical response activities; crash-time ambiguity still needs operator reconciliation.
+
 ### Fixed
 
 - Enforce delegation semantics in the issue-update handler: pre-read the human Assignee, require an explicit owner for unassigned issues, mutate Delegate without changing ownership unless an Assignee change is explicitly supplied, and post-read both fields before reporting success.

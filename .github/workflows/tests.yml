@@ -39,8 +39,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: python -m pip install --upgrade pip build ruff
+      - run: python -m pip install --upgrade pip build ruff graphql-core==3.2.6
       - run: ruff check hermes_linear_agent tests scripts __init__.py
       - run: ruff format --check hermes_linear_agent tests scripts __init__.py
       - run: python -m compileall -q hermes_linear_agent tests scripts __init__.py
       - run: python -m build
+      - name: Validate GraphQL against pinned Linear schema
+        run: python scripts/check_linear_schema.py
