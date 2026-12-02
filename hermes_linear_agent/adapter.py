@@ -46,7 +46,7 @@ from .oauth import (
     build_auth_token_update_callback,
     read_auth_token,
 )
-from .registry import current_profile_key, register_adapter, unregister_adapter
+from .registry import bind_session, current_profile_key, register_adapter, unregister_adapter
 from .webhook import (
     SUPPORTED_ACTIONS,
     LinearWebhookContext,
@@ -1462,6 +1462,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # The linear_agent toolset reaches sessions through the gateway's
         # platform-toolset resolution (plugin platforms default to their own
         # registered toolset), not through the event object.
+        bind_session(str(source.chat_id or ""), self)
         dispatch_key = self._source_session_key(source)
         keys = self._agent_session_dispatch_keys.setdefault(context.agent_session_id, {})
         keys[dispatch_key] = keys.get(dispatch_key, 0) + 1
