@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented here.
 
+## Unreleased
+
+### Changed
+
+- Validate literal GraphQL operations against a pinned Linear SDK schema in CI; update fields and results that changed in the published schema.
+- Authorize created and prompted deliveries using their respective human actor fields; require a fresh signed-body timestamp and reject missing identities.
+- Accept signed deliveries through a profile-local SQLite receipt before doing potentially slow session work. Replay pending or pre-effect receipts; quarantine ambiguous in-progress work after a crash rather than promising exactly-once writes.
+- Preserve stored OAuth scopes during migration and the existing full default scopes for fresh installs; select the token grant explicitly, and send native select options in Agent Activity signal metadata.
+- Track partial source-thread mirroring in-process so a retry does not repeat already-created canonical response activities; crash-time ambiguity still needs operator reconciliation.
+- Declare the 58 registered tools as `provides_tools` and pin the host contract with `requires_hermes: ">=0.21.4"`, so `hermes plugins validate` passes and a Git install refuses too old a Hermes at load instead of failing mid-session. Entry-point installs read distribution metadata only and are not gated by the floor; documented in the README.
+- Stop importing `utils.is_truthy_value` in the shipped adapter — that module is not published plugin API, so the import would break on any release that moves it. An identical local helper replaces it.
+- Require Python 3.14, tracking the host. hermes-agent's `uv.lock` declares `supported-markers = ["python_full_version >= '3.14'"]` and all 47 of its dependencies carry that marker, so below 3.14 Hermes installs with no dependencies at all. The CI matrix drops to 3.14 for the same reason: on 3.11–3.13 it was not testing the plugin, it was failing to import the host.
+- Install the host in CI through uv with the host's own resolver overrides. hermes-agent pins `Pillow==13.0.0` while its own `browser-harness==0.1.13` pins `pillow==12.3.0`, so `pip install -e ../hermes-agent` is unresolvable on any interpreter; its `[tool.uv] override-dependencies` are what reconcile the two, and neither pip nor `uv pip install <path>` reads a target's `[tool.uv]`. CI now derives those overrides from the cloned host so an upstream change to the pins carries over instead of going stale.
+
+### Fixed
+
+- Enforce delegation semantics in the issue-update handler: pre-read the human Assignee, require an explicit owner for unassigned issues, mutate Delegate without changing ownership unless an Assignee change is explicitly supplied, and post-read both fields before reporting success.
+- Clarify in the issue-update tool schema that delegating work to an agent changes `delegate`/`delegateId`, not the human assignee, unless reassignment is explicitly requested.
+- Return the delegate's name, display name, and email from issue reads so callers can verify Assignee and Delegate after a delegation mutation.
+- Treat “create me a ticket” / “create a ticket for me” as explicit Assignee intent in the create-issue tool contract, and return newly created issue identifiers as clickable Linear links.
+
 ## 0.4.2 — 2026-07-29
 
 ### Fixed

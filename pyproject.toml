@@ -7,7 +7,12 @@ name = "hermes-linear-agent"
 version = "0.4.2"
 description = "Linear Agent Session platform and attributed Linear tools for Hermes Agent"
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+# Tracks the host. hermes-agent's uv.lock declares
+# supported-markers = ["python_full_version >= '3.14'"] and all 47 of its
+# dependencies carry a >=3.14 marker, so there is no interpreter below 3.14 on
+# which Hermes resolves its own dependencies. Upper bound mirrors the host's
+# own requires-python (>=3.11, <3.15).
+requires-python = ">=3.14,<3.15"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Ritchie" }]
@@ -17,9 +22,7 @@ dependencies = [
 classifiers = [
   "Development Status :: 4 - Beta",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
 ]
 
 [project.urls]
@@ -38,7 +41,11 @@ dev = [
   "build>=1.2",
   "pytest>=8",
   "pytest-asyncio>=0.24",
-  "ruff>=0.9",
+  # target-version = "py314" below needs a ruff that knows that target.
+  "ruff>=0.15",
+  # tests/test_plugin_contract.py parses plugin.yaml. Hermes ships PyYAML, but the
+  # test environment must not lean on a transitive dependency of the host.
+  "PyYAML>=6",
 ]
 
 [tool.setuptools.packages.find]
@@ -50,6 +57,11 @@ asyncio_mode = "auto"
 addopts = "-ra"
 
 [tool.ruff]
+# Deliberately below requires-python. At py314 the formatter adopts PEP 758 and
+# rewrites `except (A, B):` to `except A, B:`. That is valid 3.14, but it reads
+# exactly like Python 2's `except A, B:` — which caught A and bound it to B —
+# and it makes the source unparseable by any tooling that is not 3.14-aware.
+# The runtime floor is still 3.14; this only governs the syntax ruff emits.
 target-version = "py311"
 line-length = 120
 

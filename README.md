@@ -6,6 +6,8 @@ This is an independent third-party plugin: it does not patch or vendor the Herme
 
 ## Install
 
+Requires **Python 3.14**, matching the host: hermes-agent's `uv.lock` resolves its dependencies only for `python_full_version >= '3.14'`, so an older interpreter gets a Hermes with no dependencies installed. If `hermes --version` reports an older Python, run `hermes update` first.
+
 From Git (recommended):
 
 ```bash
@@ -21,6 +23,8 @@ hermes plugins enable linear-agent
 
 Hermes itself is not distributed as a wheel and must not be added as a pip dependency. The Git installation path above is recommended for normal Hermes installations; the wheel path is intended for managed or development environments that already contain Hermes.
 
+The two paths differ in one way worth knowing. A Git install is a directory plugin, so Hermes reads `plugin.yaml` and enforces its `requires_hermes` floor — too old a host is refused at load with a stated reason. A pip install is discovered through the `hermes_agent.plugins` entry point, and entry-point manifests are built from distribution metadata only: `plugin.yaml` is never read, so the version floor does not gate there. The plugin builds on published plugin API (`gateway.config`, `gateway.platforms.base`, `gateway.platforms.helpers`, `tools.clarify_gateway`), but on the pip path an unsupported host surfaces as an import error rather than a clear refusal. Prefer the Git install unless you are pinning both sides yourself.
+
 Then verify discovery and run the platform setup wizard:
 
 ```bash
@@ -30,15 +34,28 @@ hermes gateway setup
 
 The plugin ID is `linear-agent`; the gateway platform and toolset key remain `linear_agent`.
 
+## Create the Linear app and webhooks
+
+1. In Linear, open **Settings → API → Applications → New application**.
+2. Install the app with `actor=app` so every mutation is attributed to the agent rather than a person's token.
+3. Add `app:mentionable` and `app:assignable` plus the normal `read,write` scopes. Hermes still keeps mutations disabled until their `mutation_policy` keys are enabled.
+4. Enable client credentials. Linear shows the client secret once; store it in the active Hermes profile's `.env`, never in `config.yaml` or Git.
+5. Enable **Agent Session** webhook events (`created` and `prompted`). Enable **Issue** events as well if the agent should handle delegation and issue updates.
+6. Configure a webhook signing secret and point Linear at the plugin's configured endpoint (default shown):
+
+   ```text
+   https://your-public-host.example/hermes/linear-agent
+   ```
+
+Linear cannot deliver to `localhost`. For local development, expose port `8651` (or your configured `webhook_port`) through a public HTTPS tunnel such as `cloudflared tunnel --url http://localhost:8651`, then use the tunnel URL plus `/hermes/linear-agent`.
+
 ## Recommended OAuth setup
 
 For Linear Agent/app attribution, use Linear OAuth 2.0 client credentials. Hermes stores the Linear OAuth app client ID/secret in the active profile `.env`. This plugin mints an app-actor access token with `grant_type=client_credentials`, caches it in profile-scoped plugin storage at `plugin-state/linear-agent/oauth.json`, and gets a new token before expiry or after a Linear GraphQL 401. No browser flow or refresh token is required.
 
 Fastest path: `hermes gateway setup` → **Linear Agent** — the wizard prompts for credentials, verifies them against Linear, auto-detects the app user ID, and builds the allowlist interactively. Manual steps below.
 
-1. In Linear, create or open the OAuth application for the agent and enable/use client credentials for the app.
-
-2. Add the OAuth app credentials to the profile `.env`:
+1. With the Linear application and client credentials configured as above, add the OAuth app credentials to the profile `.env`:
 
    ```bash
    LINEAR_AGENT_CLIENT_ID=...
@@ -46,7 +63,7 @@ Fastest path: `hermes gateway setup` → **Linear Agent** — the wizard prompts
    LINEAR_AGENT_OAUTH_SCOPES=read,write
    ```
 
-3. Optional one-time mint/test for a pip or source installation:
+2. Optional one-time mint/test for a pip or source installation:
 
    ```bash
    hermes-linear-agent-oauth \
@@ -56,7 +73,7 @@ Fastest path: `hermes gateway setup` → **Linear Agent** — the wizard prompts
 
    The helper reads `LINEAR_AGENT_CLIENT_ID` and `LINEAR_AGENT_CLIENT_SECRET` from the profile `.env`, writes the cached access token/expiry to plugin-owned state, and does not print token values. Runtime token reissue works from the client ID/secret even if the cached token is absent. Git-only installations can use `hermes gateway setup` instead.
 
-4. Restart the profile gateway:
+3. Restart the profile gateway:
 
    ```bash
    hermes gateway restart
@@ -181,6 +198,16 @@ https://your-public-host.example/hermes/linear-agent
 
 For local development, expose the configured port with a tunnel and use the tunnel HTTPS URL.
 
+## Smoke test and troubleshooting
+
+After starting the gateway:
+
+1. @-mention the agent on an issue. The session should acknowledge promptly and return an app-attributed response.
+2. Delegate an issue to the agent. With `mutation_policy.update_issues: true`, it should move to the team's first started state unless it is in triage.
+3. Ask the agent to change an issue field and confirm Linear attributes the write to the app identity.
+
+If nothing happens, inspect the active profile's `logs/gateway.log`. The usual causes are an invalid or missing webhook signature, an unauthorized Linear user, a tunnel pointing at the wrong port/path, or a write correctly rejected by the fail-closed `mutation_policy`.
+
 ## Notes
 
 - Normal Hermes final responses are sent as Linear `response` activities. For comment-mention sessions Linear mirrors the response into the session's thread; mentioning the agent inside an existing thread makes Linear re-anchor the conversation at a new root comment, so the reply appears there rather than in the original thread.
@@ -192,6 +219,8 @@ For local development, expose the configured port with a tunnel and use the tunn
 - `reply_in_source_thread: true` is an opt-in **workaround** for a Linear limitation: a session response can't render inline in the thread the agent was mentioned from (only the first-party `@Linear` assistant can), so when on, the agent also replies on the mention's source comment. Content then appears in both the session widget and the thread. Default off matches other third-party agents. **Remove this flag** if Linear ships native inline/source-thread replies for third-party agents (see the adapter's `_reply_in_source_thread` comment for the unwind steps).
 - `linear_agent_update_issue`/`create_issue` accept a workflow state NAME (`state: "Done"`) and resolve it to the required `stateId` automatically.
 - MCP parity: `update_issue`/`create_issue` also resolve friendly reference keys (`assignee` by name/email/`me`, `labels`, `project`, `team`, `cycle`, `milestone`, `delegate`) to Linear's `*Id` fields; `null` clears where Linear allows it, and raw `*Id` keys still pass straight through. Ambiguous or unknown names abort BEFORE the mutation and name the lookup tool.
+- Assignee and Delegate are distinct. A delegation update pre-reads the issue, preserves its human Assignee unless an explicit Assignee change accompanies the request, requires an explicitly supplied owner when the issue is unassigned, and reads both fields back before reporting success. “Create me a ticket” and “create a ticket for me” are explicit instructions to resolve the requesting human's actual Linear identity and set them as Assignee; do not pass the literal friendly value `me`, which identifies the agent app user in this integration.
+- `create_issue` returns the new identifier as a clickable Markdown link using Linear's canonical issue URL; callers should preserve that link whenever presenting the identifier or title.
 - `update_issue` manages issue relations (`blocks`, `blockedBy`, `relatedTo` — append-only; `removeBlocks`/`removeBlockedBy`/`removeRelatedTo` to remove; `parentId`; `duplicateOf`) and URL attachments (`links: [{url, title}]`, append-only). `blockedBy` is stored as the inverse of `blocks`.
 - `linear_agent_create_comment` also edits an existing comment (pass `comment_id`, gated on `update_comments`) and posts threaded replies (`parentId`). Comments can target a non-issue parent — pass exactly ONE of `project_id`, `project_update_id`, `initiative_id`, `initiative_update_id`, or `document_content_id` instead of `issue_id`.
 - Customers, release notes, and issue labels: `linear_agent_save_customer` (gated on `create_customers`/`update_customers`), `linear_agent_delete_customer` (`delete_customers`), `linear_agent_save_release_note` (release-family umbrella — `create_releases`/`update_releases`; `pipelineId` required to create), and `linear_agent_create_issue_label` (`create_labels`; omit `team_id` for a workspace-wide label). New reads (no policy): `linear_agent_get_team`, `_get_milestone`, `_get_document`, `_get_attachment`, `_get_release_note`, `_get_agent_skill`, `_list_project_labels`, `_list_release_notes`, `_list_agent_skills`.
@@ -205,7 +234,8 @@ For local development, expose the configured port with a tunnel and use the tunn
 - Long turns surface an ephemeral "Working on it…" `thought` (rate-limited) as Linear's equivalent of a typing indicator.
 - `linear_agent_set_session_links` attaches external URLs (PRs, docs) to the session — these render in Linear and also count as session activity.
 - `linear_agent_update_plan` publishes the agent's execution plan (Linear **Agent Plans**, technology preview) as a live checklist on the session. The plan is replaced in full on every call — the model sends every step with its current status (`pending`/`inProgress`/`completed`/`canceled`).
-- **Disengagement respect (`stop` signal):** a human `stop` signal (delivered on a `prompted` Agent Activity) halts the session immediately — the activity body is not dispatched as a prompt, any in-flight turn is interrupted, and a single confirming `response` activity is posted. No further Linear writes are made for that turn.
+- **Disengagement respect (`stop` signal):** a human `stop` signal is admitted quickly, interrupts recorded active dispatch keys (including turns started by a different human), does not dispatch the stop body as a prompt, and posts a confirming activity only if interrupt and posting succeed. Already-started external requests cannot be rolled back; concurrent side tasks and gateway busy-path cancellation require integration testing before claiming no subsequent writes.
+- **Delivery receipt:** signed accepted webhooks are stored in the profile-local `plugin-state/linear-agent/deliveries.sqlite3` (mode `0600`, SQLite synchronous FULL) before HTTP 200. `pending`/pre-effect `preparing` deliveries resume on restart. Once a delivery reaches the effect boundary, an interrupted `working` delivery is quarantined for operator reconciliation rather than blindly repeated. A local HTTP 200 is not proof of exactly-once processing. The journal contains webhook payloads; keep profile backups private.
 - The GraphQL client retries once on HTTP 429 honoring `Retry-After`, and routes through `LINEAR_AGENT_PROXY`/standard proxy env vars when set.
 - Do not put real tokens or webhook secrets in `config.yaml` or docs.
 

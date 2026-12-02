@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 from collections.abc import Mapping
@@ -238,23 +239,23 @@ def is_stale_body_timestamp(
     *,
     tolerance_seconds: int = 60,
 ) -> bool:
-    """Replay guard for deliveries whose timestamp rides only in the body.
+    """Check the signed Linear millisecond timestamp, irrespective of headers.
 
-    Header freshness is enforced during signature verification; without a
-    timestamp header, the signed ``webhookTimestamp`` body field is the only
-    thing stopping a captured delivery from replaying after the dedup TTL.
+    A header is not part of the raw-body HMAC and cannot establish freshness.
+    Missing or malformed timestamps fail closed for direct Linear deliveries.
     """
-    if _header(headers, *TIMESTAMP_HEADERS):
-        return False
     ts = payload.get("webhookTimestamp")
-    if not ts:
-        return False
+    if isinstance(ts, bool) or ts is None:
+        return True
     try:
         ts_value = float(ts)
     except (TypeError, ValueError):
-        return False
-    ts_seconds = ts_value / 1000 if ts_value > 10_000_000_000 else ts_value
-    return abs(time.time() - ts_seconds) > tolerance_seconds
+        return True
+    return not (
+        math.isfinite(ts_value)
+        and ts_value >= 1_000_000_000_000
+        and abs(time.time() - ts_value / 1000) <= tolerance_seconds
+    )
 
 
 def describe_signature_headers(headers: Mapping[str, str]) -> dict[str, Any]:
@@ -361,7 +362,7 @@ def extract_context(
             comment_id="",
             actor_user_id=_string(actor.get("id") or payload.get("actorUserId")),
             actor_user_name=_string(actor.get("name")),
-            team_id=_string(team.get("id") or payload.get("teamId")),
+            team_id=_string(team.get("id") or data.get("teamId") or payload.get("teamId")),
             prompt_context="",
             guidance="",
             user_request="",
@@ -383,6 +384,18 @@ def extract_context(
     actor = payload.get("actor") if isinstance(payload.get("actor"), dict) else {}
     agent_activity = payload.get("agentActivity") if isinstance(payload.get("agentActivity"), dict) else {}
     activity_actor = agent_activity.get("actor") if isinstance(agent_activity.get("actor"), dict) else {}
+    # The responsible human on creation is not necessarily the later prompt's
+    # author. Never authorize a prompted event via its session creator.
+    person = (
+        (agent_activity.get("user") if isinstance(agent_activity.get("user"), dict) else {})
+        if action == "prompted"
+        else (session.get("creator") if isinstance(session.get("creator"), dict) else {})
+    )
+    person_id = (
+        (agent_activity.get("userId") or person.get("id"))
+        if action == "prompted"
+        else (session.get("creatorId") or person.get("id"))
+    )
 
     agent_session_id = _string(session.get("id") or payload.get("agentSessionId"))
     if not agent_session_id:
@@ -418,18 +431,21 @@ def extract_context(
             or payload.get("organizationId")
             or _get_path(payload, "workspace", "id")
         ),
-        issue_id=_string(issue.get("id")),
+        issue_id=_string(issue.get("id") or session.get("issueId")),
         issue_identifier=_string(issue.get("identifier")),
         issue_title=_string(issue.get("title")),
-        comment_id=_string(comment.get("id")),
+        comment_id=_string(comment.get("id") or session.get("commentId")),
+        # No fallback to the session creator or generic actor for prompted
+        # events: the stop/follow-up author must be independently known.
         actor_user_id=_string(
-            actor.get("id")
-            or activity_actor.get("id")
-            or payload.get("actorUserId")
-            or _get_path(payload, "user", "id")
+            person_id
+            if action == "prompted"
+            else (person_id or actor.get("id") or payload.get("actorUserId") or _get_path(payload, "user", "id"))
         ),
-        actor_user_name=_string(actor.get("name") or activity_actor.get("name") or _get_path(payload, "user", "name")),
-        team_id=_string(team.get("id") or payload.get("teamId")),
+        actor_user_name=_string(
+            person.get("name") or actor.get("name") or activity_actor.get("name") or _get_path(payload, "user", "name")
+        ),
+        team_id=_string(team.get("id") or issue.get("teamId") or payload.get("teamId")),
         prompt_context=_string(payload.get("promptContext") or session.get("promptContext")),
         guidance=_guidance_text(payload.get("guidance") or session.get("guidance")),
         user_request=user_request,
@@ -463,6 +479,8 @@ def is_authorized(
     users = {str(item).strip() for item in (allowed_users or []) if str(item).strip()}
     teams = {str(item).strip() for item in (allowed_teams or []) if str(item).strip()}
 
+    if not context.actor_user_id:
+        return False
     if not allow_all_users and context.actor_user_id not in users:
         return False
     if teams and context.team_id not in teams:

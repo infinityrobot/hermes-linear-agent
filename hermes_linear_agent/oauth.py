@@ -83,6 +83,7 @@ class LinearOAuthConfig:
     expires_at: float = 0.0
     token_url: str = LINEAR_TOKEN_URL
     oauth_scopes: str = DEFAULT_SCOPES
+    grant_type: str = "client_credentials"
     refresh_skew_seconds: int = REFRESH_SKEW_SECONDS
     persist_callback: TokenUpdateCallback | None = None
     session_factory: Callable[..., Any] | None = None
@@ -167,21 +168,15 @@ class LinearOAuthTokenManager:
                     "expires_at": self.config.expires_at,
                 }
             token_data: dict[str, Any] | None = None
-            client_credentials_error: LinearOAuthError | None = None
-            if self.config.can_client_credentials:
-                try:
-                    token_data = await _async_client_credentials_token(
-                        token_url=self.config.token_url,
-                        client_id=self.config.client_id,
-                        client_secret=self.config.client_secret,
-                        scope=self.config.oauth_scopes,
-                        session_factory=self.config.session_factory,
-                    )
-                except LinearOAuthError as exc:
-                    client_credentials_error = exc
-                    if not self.config.can_refresh:
-                        raise
-            if token_data is None and self.config.can_refresh:
+            if self.config.grant_type == "client_credentials":
+                token_data = await _async_client_credentials_token(
+                    token_url=self.config.token_url,
+                    client_id=self.config.client_id,
+                    client_secret=self.config.client_secret,
+                    scope=self.config.oauth_scopes,
+                    session_factory=self.config.session_factory,
+                )
+            elif self.config.grant_type == "refresh_token" and self.config.can_refresh:
                 try:
                     token_data = await _async_refresh_token(
                         token_url=self.config.token_url,
@@ -202,9 +197,11 @@ class LinearOAuthTokenManager:
                             "or configure LINEAR_AGENT_CLIENT_ID/LINEAR_AGENT_CLIENT_SECRET "
                             "for client-credentials tokens"
                         ) from exc
-                    if client_credentials_error is not None:
-                        raise client_credentials_error from exc
                     raise
+            elif self.config.grant_type not in {"client_credentials", "refresh_token"}:
+                raise LinearOAuthError("Unsupported Linear OAuth grant type")
+            else:
+                raise LinearOAuthError("Configured refresh-token grant has no refresh token")
             if token_data is None:
                 raise LinearOAuthError("Linear OAuth token request did not produce a response")
             self._apply_token_response(token_data)

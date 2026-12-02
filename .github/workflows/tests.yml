@@ -13,17 +13,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        # 3.14 only, tracking the host: hermes-agent's uv.lock declares
+        # supported-markers python_full_version >= '3.14' and every one of its
+        # dependencies carries that marker, so on 3.11-3.13 `pip install -e
+        # ../hermes-agent` installs the package with no dependencies at all and
+        # collection dies importing ruamel.yaml.
+        python-version: ["3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
+      - uses: astral-sh/setup-uv@v5
       - run: git clone --depth 1 https://github.com/NousResearch/hermes-agent.git ../hermes-agent
-      - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e ../hermes-agent
-      - run: python -m pip install -e ".[dev]"
+      # hermes-agent's declared metadata is unresolvable by a strict resolver:
+      # it pins Pillow==13.0.0 while its own browser-harness==0.1.13 pins
+      # pillow==12.3.0. Its [tool.uv] override-dependencies are what reconcile
+      # that, and neither pip nor `uv pip install <path>` reads a target's
+      # [tool.uv]. Derive the overrides from the host rather than hardcoding
+      # them, so an upstream change to the pins carries over here.
+      - name: Derive the host's uv resolver overrides
+        run: |
+          python - <<'PY' > ../hermes-overrides.txt
+          import tomllib
+
+          with open("../hermes-agent/pyproject.toml", "rb") as handle:
+              uv = tomllib.load(handle)["tool"]["uv"]
+          print("\n".join(uv.get("override-dependencies", [])))
+          PY
+          cat ../hermes-overrides.txt
+      - run: uv venv --python ${{ matrix.python-version }}
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - run: uv pip install --override ../hermes-overrides.txt -e ../hermes-agent
+      - run: uv pip install --override ../hermes-overrides.txt -e ".[dev]"
       - run: pytest
       - name: Verify pip entry-point loading
         run: |
@@ -37,10 +59,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: pip
-      - run: python -m pip install --upgrade pip build ruff
+      - run: python -m pip install --upgrade pip build "ruff>=0.15" graphql-core==3.2.6
       - run: ruff check hermes_linear_agent tests scripts __init__.py
       - run: ruff format --check hermes_linear_agent tests scripts __init__.py
       - run: python -m compileall -q hermes_linear_agent tests scripts __init__.py
       - run: python -m build
+      - name: Validate GraphQL against pinned Linear schema
+        run: python scripts/check_linear_schema.py

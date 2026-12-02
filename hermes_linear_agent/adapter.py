@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from utils import is_truthy_value as _boolish
-
 try:
     from aiohttp import web
 
@@ -39,7 +37,9 @@ except Exception as e:
     logging.getLogger(__name__).warning(f"[linear_agent] Failed to register tools: {e}")
 
 from .client import DEFAULT_LINEAR_GRAPHQL_URL, LinearGraphQLClient
+from .delivery_journal import DeliveryJournal
 from .oauth import (
+    DEFAULT_SCOPES,
     LINEAR_TOKEN_URL,
     LinearOAuthConfig,
     LinearOAuthTokenManager,
@@ -103,6 +103,23 @@ MAX_MESSAGE_LENGTH = 40_000
 
 def _str_env(name: str) -> str:
     return os.getenv(name, "").strip()
+
+
+_TRUTHY_STRINGS = frozenset({"1", "true", "yes", "on"})
+
+
+def _boolish(value: Any, default: bool = False) -> bool:
+    """Coerce bool-ish config values, mirroring Hermes' shared truthy set.
+
+    Kept local rather than imported from ``utils``: that module is not part of
+    the published plugin API, so the import would break on any release that
+    moves it.
+    """
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUTHY_STRINGS
+    return bool(value)
 
 
 def _first_secret(extra: dict[str, Any], key: str, env_name: str) -> str:
@@ -194,9 +211,13 @@ def _build_oauth_manager(extra: dict[str, Any], access_token: str) -> LinearOAut
     token_url = str(
         extra.get("token_url") or _str_env("LINEAR_AGENT_TOKEN_URL") or auth_state.get("token_url") or LINEAR_TOKEN_URL
     )
+
+    # A scope change can invalidate app-actor tokens on another host. Preserve
+    # the stored scope during migration unless the operator explicitly changes it.
     oauth_scopes = str(
-        extra.get("oauth_scopes") or _str_env("LINEAR_AGENT_OAUTH_SCOPES") or auth_state.get("scope") or "read,write"
-    )
+        extra.get("oauth_scopes") or _str_env("LINEAR_AGENT_OAUTH_SCOPES") or auth_state.get("scope") or DEFAULT_SCOPES
+    ).replace(" ", ",")
+    grant_type = str(auth_state.get("grant_type") or ("refresh_token" if refresh_token else "client_credentials"))
     persist_tokens = _bool_opt(extra, "persist_tokens", "LINEAR_AGENT_PERSIST_TOKENS", True)
     if persist_tokens:
         callback = build_auth_token_update_callback(
@@ -216,6 +237,7 @@ def _build_oauth_manager(extra: dict[str, Any], access_token: str) -> LinearOAut
             expires_at=expires_at,
             token_url=token_url,
             oauth_scopes=oauth_scopes,
+            grant_type=grant_type,
             persist_callback=callback,
         )
     )
@@ -524,6 +546,11 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # Agent Session ID -> (issue ID, source thread root comment ID). Routes
         # are consumed exactly once by send(); bounded against abandoned runs.
         self._source_thread_routes: dict[str, tuple[str, str]] = {}
+        # Avoid repeating canonical activities after a partial mirror failure.
+        self._response_progress: dict[tuple[str, str], dict[str, Any]] = {}
+        # A prompted stop may come from a different human than the one who
+        # started the turn; remember actual dispatch keys, not the stop author.
+        self._agent_session_dispatch_keys: dict[str, dict[str, int]] = {}
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not AIOHTTP_AVAILABLE:
@@ -573,6 +600,9 @@ class LinearAgentAdapter(BasePlatformAdapter):
             self._webhook_path,
         )
         set_active_adapter(self)
+        # Resume only receipts that never entered the side-effecting phase.
+        for identity, body, headers, profile in self._get_delivery_journal().pending():
+            self._schedule_delivery(identity, headers, body, profile)
         return True
 
     async def _discover_app_user_id(self) -> None:
@@ -687,27 +717,45 @@ class LinearAgentAdapter(BasePlatformAdapter):
             return await self._send_issue_comment(issue_id, content)
         activity: dict[str, Any] = {}
         chunks = _split_message(content, self.MAX_MESSAGE_LENGTH)
+        progress_key = (agent_session_id, content)
+        if progress_key not in self._response_progress and len(self._response_progress) >= 256:
+            logger.warning("[linear_agent] Evicting oldest incomplete response progress; inspect partial deliveries")
+            self._response_progress.pop(next(iter(self._response_progress)))
+        progress = self._response_progress.setdefault(progress_key, {"canonical_chunks": 0, "mirror_chunks": 0})
         try:
             # Nothing upstream chunks the non-streaming path, so oversized
             # responses are split here rather than failing the whole send.
-            for chunk in chunks:
-                activity = await self._client.create_response(agent_session_id, chunk)
+            for index, chunk in enumerate(chunks):
+                if index < progress["canonical_chunks"]:
+                    activity = progress["activity"]
+                    continue
+                activity = await self._client.create_response(
+                    agent_session_id,
+                    chunk,
+                    **({"signal": "continue"} if index < len(chunks) - 1 else {}),
+                )
+                progress["canonical_chunks"] = index + 1
+                progress["activity"] = activity
         except Exception as exc:  # noqa: BLE001 - adapter boundary returns SendResult
             logger.warning("[linear_agent] Failed to create response activity: %s", exc)
             return SendResult(success=False, error=str(exc))
 
         source_reply: dict[str, Any] | None = None
-        source_route = self._source_thread_routes.pop(agent_session_id, None)
+        source_route = self._source_thread_routes.get(agent_session_id)
         if source_route:
             source_issue_id, root_comment_id = source_route
             try:
-                for chunk in chunks:
+                for index, chunk in enumerate(chunks):
+                    if index < progress["mirror_chunks"]:
+                        continue
                     source_reply = await self._client.create_comment(
                         source_issue_id,
                         chunk,
                         parent_id=root_comment_id,
                         mutation_policy=self._mutation_policy,
                     )
+                    progress["mirror_chunks"] = index + 1
+                self._source_thread_routes.pop(agent_session_id, None)
                 logger.info(
                     "[linear_agent] Mirrored final response for session %s to source thread root %s",
                     agent_session_id,
@@ -725,6 +773,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
                     error=f"Agent response created, but source-thread mirror failed: {exc}",
                     raw_response=activity,
                 )
+        self._response_progress.pop(progress_key, None)
         return SendResult(
             success=True,
             message_id=str(activity.get("id") or ""),
@@ -779,14 +828,20 @@ class LinearAgentAdapter(BasePlatformAdapter):
         else:
             body = question
 
+        # Linear needs structured options for its native select control. Fall
+        # back to a plain elicitation for oversized/invalid option sets.
+        options = [{"value": str(choice), "label": str(choice)} for choice in choices or []]
+        native_select = (
+            bool(options)
+            and len(options) <= 100
+            and all(option["value"].strip() and len(option["value"]) <= 256 for option in options)
+        )
         try:
-            # `select` is the agent→human signal for choice elicitations
-            # (Linear agent-signals contract).
             activity = await self._client.create_response(
                 agent_session_id,
                 body,
                 response_type="elicitation",
-                signal="select" if choices else None,
+                **({"signal": "select", "signal_metadata": {"options": options}} if native_select else {}),
             )
         except Exception as exc:  # noqa: BLE001 - adapter boundary returns SendResult
             logger.warning("[linear_agent] Failed to create elicitation activity: %s", exc)
@@ -845,6 +900,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
                 dict(request.headers),
                 raw_body,
                 profile=profile,
+                deferred=True,
             )
         except Exception:
             logger.exception("[linear_agent] Unhandled webhook failure")
@@ -857,6 +913,9 @@ class LinearAgentAdapter(BasePlatformAdapter):
         raw_body: bytes,
         *,
         profile: str | None = None,
+        deferred: bool = False,
+        accepted_receipt: bool = False,
+        receipt_identity: str | None = None,
     ) -> tuple[dict[str, Any], int]:
         if self._webhook_secret:
             if not verify_linear_signature(headers, raw_body, self._webhook_secret):
@@ -881,7 +940,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
         except LinearWebhookError as exc:
             return {"error": str(exc)}, 400
 
-        if is_stale_body_timestamp(payload, headers):
+        if not accepted_receipt and is_stale_body_timestamp(payload, headers):
             logger.warning("[linear_agent] Rejecting stale webhook delivery (replay guard)")
             return {"error": "Stale webhook delivery"}, 400
 
@@ -917,7 +976,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # imply the configured workspace. Enforced before authorization and
         # all side effects; 200 so Linear doesn't retry legitimate traffic
         # from the app's other workspaces.
-        if self._workspace_id and context.workspace_id and context.workspace_id != self._workspace_id:
+        if self._workspace_id and context.workspace_id != self._workspace_id:
             logger.warning(
                 "[linear_agent] Ignoring webhook from workspace %s (configured workspace: %s)",
                 context.workspace_id,
@@ -947,13 +1006,31 @@ class LinearAgentAdapter(BasePlatformAdapter):
                 context.actor_user_id,
                 context.team_id,
             )
-            return {"error": "Unauthorized Linear user or team"}, 403
+            # Authenticated traffic rejected by local policy is handled, not a
+            # transient webhook failure. Do not ask Linear to retry it three times.
+            return {"status": "ignored", "reason": "unauthorized sender or team"}, 200
+
+        if deferred:
+            identity = f"{context.workspace_id}:{context.delivery_id}"
+            try:
+                fresh = self._get_delivery_journal().accept(identity, raw_body, headers, profile)
+            except ValueError:
+                return {"error": "Conflicting delivery identity"}, 400
+            if fresh:
+                self._schedule_delivery(identity, headers, raw_body, profile)
+            return {"status": "accepted" if fresh else "duplicate", "delivery_id": context.delivery_id}, 200
 
         if self._dedup.is_duplicate(context.delivery_id):
             return {
                 "status": "duplicate",
                 "delivery_id": context.delivery_id,
             }, 200
+
+        # Everything below may write to Linear or dispatch a model/tool turn.
+        # Parsing and authorization before this point are safe to replay if
+        # the host dies while a receipt is still 'preparing'.
+        if accepted_receipt and receipt_identity:
+            self._get_delivery_journal().begin_effects(receipt_identity)
 
         # Human→agent "stop" signal: halt immediately, make no further writes
         # beyond the required confirmation, and do NOT dispatch the activity
@@ -1034,6 +1111,41 @@ class LinearAgentAdapter(BasePlatformAdapter):
             "delivery_id": context.delivery_id,
             "agent_session_id": context.agent_session_id,
         }, 200
+
+    def _get_delivery_journal(self) -> DeliveryJournal:
+        # Resolve when the gateway binds the owning profile, not at discovery.
+        if not hasattr(self, "_delivery_journal"):
+            self._delivery_journal = DeliveryJournal()
+        return self._delivery_journal
+
+    def _schedule_delivery(self, identity: str, headers: dict[str, str], raw_body: bytes, profile: str | None) -> None:
+        task = asyncio.create_task(self._run_deferred_delivery(identity, headers, raw_body, profile))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _run_deferred_delivery(
+        self, identity: str, headers: dict[str, str], raw_body: bytes, profile: str | None
+    ) -> None:
+        journal = self._get_delivery_journal()
+        if not journal.claim(identity):
+            return
+        try:
+            response, status = await self.handle_webhook(
+                headers, raw_body, profile=profile, accepted_receipt=True, receipt_identity=identity
+            )
+            if status == 200 and response.get("status") not in {"error", "ignored"}:
+                journal.complete(identity)
+            else:
+                logger.error(
+                    "[linear_agent] Accepted delivery %s did not complete (HTTP %d, status %s); inspect journal",
+                    identity,
+                    status,
+                    response.get("status"),
+                )
+        except Exception:
+            # Side effects may have landed; do not automatically replay a
+            # 'working' delivery with an ambiguous outcome.
+            logger.exception("[linear_agent] Accepted delivery %s has ambiguous outcome", identity)
 
     async def _prepare_source_thread_route(self, context: LinearWebhookContext) -> None:
         """Resolve and retain the renderable root for one deterministic mirror."""
@@ -1265,13 +1377,7 @@ class LinearAgentAdapter(BasePlatformAdapter):
         dispatch path) so the interrupt targets the same _active_sessions
         entry the running turn holds.
         """
-        from gateway.session import build_session_key
-
-        return build_session_key(
-            self._build_source(context, profile=profile),
-            group_sessions_per_user=self.config.extra.get("group_sessions_per_user", True),
-            thread_sessions_per_user=self.config.extra.get("thread_sessions_per_user", False),
-        )
+        return self._source_session_key(self._build_source(context, profile=profile))
 
     async def _handle_stop_signal(
         self, context: LinearWebhookContext, *, profile: str | None = None
@@ -1287,20 +1393,20 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # (sets the session's interrupt Event and stops typing); no-op if no
         # turn is active, which keeps stop idempotent.
         try:
-            session_key = self._session_key_for(context, profile=profile)
-            had_active_turn = session_key in getattr(self, "_active_sessions", {})
+            active = getattr(self, "_active_sessions", {})
+            dispatch_keys = self._agent_session_dispatch_keys.get(session_id) or {
+                self._session_key_for(context, profile=profile)
+            }
             logger.info(
-                "[linear_agent] Stop signal for session %s (active turn: %s)",
+                "[linear_agent] Stop signal for session %s (active keys: %d)",
                 session_id,
-                had_active_turn,
+                sum(key in active for key in dispatch_keys),
             )
-            await self.interrupt_session_activity(session_key, session_id)
-        except Exception:  # noqa: BLE001 - stop must still confirm even if interrupt fails
-            logger.warning(
-                "[linear_agent] Failed to interrupt session %s on stop signal",
-                session_id,
-                exc_info=True,
-            )
+            for session_key in dispatch_keys:
+                await self.interrupt_session_activity(session_key, session_id)
+        except Exception:  # noqa: BLE001 - do not falsely confirm a failed interrupt
+            logger.exception("[linear_agent] Failed to interrupt session %s on stop signal", session_id)
+            return {"error": "Unable to interrupt Linear Agent session"}, 503
         # Stop the typing heartbeat for this session.
         self._typing_marks.pop(session_id, None)
         # Emit the single confirming final activity Linear requires on stop.
@@ -1309,12 +1415,9 @@ class LinearAgentAdapter(BasePlatformAdapter):
                 session_id,
                 "Stopped — I will take no further actions in this session. Ask again if you'd like me to continue.",
             )
-        except Exception as exc:  # noqa: BLE001 - adapter boundary
-            logger.warning(
-                "[linear_agent] Failed to post stop confirmation for %s: %s",
-                session_id,
-                exc,
-            )
+        except Exception:  # noqa: BLE001 - adapter boundary
+            logger.exception("[linear_agent] Failed to post stop confirmation for %s", session_id)
+            return {"error": "Unable to confirm stopped Linear Agent session"}, 503
         return {
             "status": "stopped",
             "delivery_id": context.delivery_id,
@@ -1345,7 +1448,17 @@ class LinearAgentAdapter(BasePlatformAdapter):
         # The linear_agent toolset reaches sessions through the gateway's
         # platform-toolset resolution (plugin platforms default to their own
         # registered toolset), not through the event object.
-        await self.handle_message(event)
+        dispatch_key = self._source_session_key(source)
+        keys = self._agent_session_dispatch_keys.setdefault(context.agent_session_id, {})
+        keys[dispatch_key] = keys.get(dispatch_key, 0) + 1
+        try:
+            await self.handle_message(event)
+        finally:
+            keys[dispatch_key] -= 1
+            if keys[dispatch_key] == 0:
+                del keys[dispatch_key]
+            if not keys:
+                self._agent_session_dispatch_keys.pop(context.agent_session_id, None)
 
 
 # Issue IDs (UUIDs) and identifiers (e.g. "ENG-123") only — anything else is
@@ -1482,6 +1595,7 @@ def interactive_setup() -> None:
                 client_id=client_id,
                 client_secret=client_secret,
                 env_path=get_env_path(),
+                scope=_str_env("LINEAR_AGENT_OAUTH_SCOPES") or DEFAULT_SCOPES,
             )
             # The helper never returns token values; read the cached token
             # it persisted so the verify/auto-detect steps below can run.

@@ -600,6 +600,11 @@ async def linear_agent_update_issue(*args, **kwargs) -> str:
     if not input_data:
         return "❌ linear_agent_update_issue: missing input / fields to update"
 
+    delegate_target_requested = any(
+        key in input_data and input_data[key] is not None for key in ("delegate", "delegateId")
+    )
+    assignee_change_requested = any(key in input_data for key in ("assignee", "assigneeId"))
+
     client, policy, app_user_id = _client_policy_appuser()
     try:
         error = _resolve_priority(input_data) or _resolve_estimate(input_data)
@@ -610,10 +615,19 @@ async def linear_agent_update_issue(*args, **kwargs) -> str:
         # (both resolvers prefer input scope over this fallback, so a move
         # resolves state/labels/cycle against the DESTINATION team).
         team_id = project_id = None
-        if _references_need_issue(input_data):
+        issue = None
+        if delegate_target_requested or _references_need_issue(input_data):
             issue = await client.get_issue(issue_id)
-            team_id = ((issue or {}).get("team") or {}).get("id")
-            project_id = ((issue or {}).get("project") or {}).get("id")
+            if not issue:
+                return f"❌ Linear issue {issue_id} was not found"
+            team_id = (issue.get("team") or {}).get("id")
+            project_id = (issue.get("project") or {}).get("id")
+        assignee_before = ((issue or {}).get("assignee") or {}) if delegate_target_requested else {}
+        if delegate_target_requested and not assignee_before.get("id") and not assignee_change_requested:
+            return (
+                f"❌ Cannot delegate {issue_id}: the issue has no human Assignee. "
+                "Ask who should own the issue before setting Delegate."
+            )
         error = await _resolve_issue_references(
             client, input_data, team_id=team_id, project_id=project_id, app_user_id=app_user_id
         )
@@ -625,12 +639,35 @@ async def linear_agent_update_issue(*args, **kwargs) -> str:
         # Relations/links are separate mutations — split them out of the
         # IssueUpdateInput payload so they don't reach issueUpdate.
         rel = {k: input_data.pop(k) for k in _RELATION_KEYS if k in input_data}
+        expected_delegate_id = input_data.get("delegateId") if delegate_target_requested else None
+        expected_assignee_id = input_data.get("assigneeId") if assignee_change_requested else assignee_before.get("id")
+        if delegate_target_requested and not expected_assignee_id:
+            return (
+                f"❌ Cannot delegate {issue_id}: Delegate requires a human Assignee. "
+                "Provide the explicitly requested owner instead of leaving or making the issue unassigned."
+            )
         applied = ""
         if input_data:
             await client.update_issue(issue_id, input_data, mutation_policy=policy)
             applied = f" ({_applied_summary(input_data)})"
         rel_results = await _apply_issue_relations(client, issue_id, rel, policy) if rel else []
         msg = f"✅ Updated {issue_id}{applied}. {_ATTRIBUTION}"
+        if delegate_target_requested:
+            issue_after = await client.get_issue(issue_id)
+            assignee_after = (issue_after or {}).get("assignee") or {}
+            delegate_after = (issue_after or {}).get("delegate") or {}
+            if assignee_after.get("id") != expected_assignee_id or delegate_after.get("id") != expected_delegate_id:
+                return (
+                    f"❌ Delegation verification failed for {issue_id}: expected Assignee "
+                    f"{expected_assignee_id} and Delegate "
+                    f"{expected_delegate_id}; read back Assignee "
+                    f"{assignee_after.get('name') or assignee_after.get('id') or 'none'} and Delegate "
+                    f"{delegate_after.get('name') or delegate_after.get('id') or 'none'}."
+                )
+            msg += (
+                f" Verified Assignee {assignee_after.get('name') or assignee_after.get('id')}; "
+                f"Delegate {delegate_after.get('name') or delegate_after.get('id')}."
+            )
         if rel_results:
             msg += " Relations/links: " + "; ".join(rel_results) + "."
         return msg
@@ -729,7 +766,11 @@ async def linear_agent_create_issue(*args, **kwargs) -> str:
         result = await client.create_issue(input_data, mutation_policy=policy)
         new_id = result.get("id") or result.get("identifier")
         identifier = result.get("identifier") or result.get("id") or "new issue"
-        msg = f"✅ Created {identifier}. Linear history will show the agent as creator."
+        title = result.get("title")
+        url = result.get("url")
+        issue_label = f"{identifier} — {title}" if title else identifier
+        issue_ref = f"[{issue_label}]({url})" if url else issue_label
+        msg = f"✅ Created {issue_ref}. Linear history will show the agent as creator."
         if links and new_id:
             link_results = await _apply_issue_relations(client, new_id, {"links": links}, policy)
             if link_results:
@@ -1395,7 +1436,11 @@ _TOOLS: list[tuple[Callable[..., Any], dict[str, Any], str]] = [
         _schema(
             "linear_agent_update_issue",
             _preferred(
-                "Update an existing Linear issue (status, assignee, priority, labels, project, etc.).",
+                "Update an existing Linear issue (status, delegate, assignee, priority, labels, project, etc.). "
+                "Delegation rule: when asked to delegate an issue to an agent, first read the issue, preserve "
+                "its human assignee, update only Delegate, then read it back and verify both Assignee and Delegate. "
+                "If no human assignee exists, stop and ask who should own the issue rather than guessing. "
+                "Delegation does not mean reassignment unless the requester explicitly asks for both.",
                 "mcp_linear_save_issue",
             ),
             {
@@ -1415,7 +1460,8 @@ _TOOLS: list[tuple[Callable[..., Any], dict[str, Any], str]] = [
                     "'me'→assigneeId), labels (names or IDs→labelIds), project (name→"
                     "projectId), team (name/key→teamId), cycle (name/number→cycleId), "
                     "milestone (name→projectMilestoneId), delegate (name or 'me'→"
-                    "delegateId). Raw *Id keys also pass straight through. Also: "
+                    "delegateId). For a delegation-only request, pass delegate/delegateId only; "
+                    "do not pass assignee/assigneeId. Raw *Id keys also pass straight through. Also: "
                     "priority (NAME like 'Low' preferred, or number 0=None, 1=Urgent, "
                     "2=High, 3=Medium, 4=Low — 0 CLEARS priority), estimate (integer "
                     "points on the TEAM's scale — check issueEstimationType via "
@@ -1489,7 +1535,15 @@ _TOOLS: list[tuple[Callable[..., Any], dict[str, Any], str]] = [
         linear_agent_create_issue,
         _schema(
             "linear_agent_create_issue",
-            _preferred("Create a new Linear issue.", "mcp_linear_create_issue"),
+            _preferred(
+                "Create a new Linear issue. If the requester says 'create me a ticket', 'create a ticket for me', "
+                "or explicitly names a human owner, resolve and set that person as Assignee; do not leave the "
+                "issue unassigned. Resolve the requester's actual Linear user by name, email, or ID; do not pass "
+                "the literal friendly value 'me', which means the agent app user in this integration. The result "
+                "includes a clickable Markdown link: preserve that link whenever quoting the new issue identifier "
+                "or title in the user-facing response.",
+                "mcp_linear_create_issue",
+            ),
             {
                 "team_id": {"type": "string", "description": "Linear team ID or key (e.g. 'eng' or UUID)"},
                 "input": _input_prop(

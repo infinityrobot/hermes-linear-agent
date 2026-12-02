@@ -287,7 +287,7 @@ class LinearGraphQLClient:
 mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {
   issueUpdate(id: $id, input: $input) {
     success
-    issue { id identifier title }
+    issue { id identifier title url }
   }
 }
 """,
@@ -373,7 +373,7 @@ mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
 mutation IssueCreate($input: IssueCreateInput!) {
   issueCreate(input: $input) {
     success
-    issue { id identifier title }
+    issue { id identifier title url }
   }
 }
 """,
@@ -675,7 +675,7 @@ query ProjectUpdate($id: String!) {
 mutation CustomerNeedUpdate($id: String!, $input: CustomerNeedUpdateInput!) {
   customerNeedUpdate(id: $id, input: $input) {
     success
-    customerNeed { id body }
+    customerNeed: need { id body }
   }
 }
 """,
@@ -698,7 +698,7 @@ mutation CustomerNeedUpdate($id: String!, $input: CustomerNeedUpdateInput!) {
 mutation CustomerNeedCreate($input: CustomerNeedCreateInput!) {
   customerNeedCreate(input: $input) {
     success
-    customerNeed { id body customer { id name } }
+    customerNeed: need { id body customer { id name } }
   }
 }
 """,
@@ -852,8 +852,8 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         q = """
         query Issue($id: String!) {
           issue(id: $id) {
-            id identifier title description state { id name type } assignee { id name } team { id key name }
-            delegate { id } priority project { id name } dueDate createdAt updatedAt
+            id identifier title url description state { id name type } assignee { id name } team { id key name }
+            delegate { id name displayName email } priority project { id name } dueDate createdAt updatedAt
           }
         }
         """
@@ -977,7 +977,7 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         q = """
         query Customers($first: Int, $filter: CustomerFilter) {
           customers(first: $first, filter: $filter) {
-            nodes { id name slugId tier status owner { id name } }
+            nodes { id name slugId tier { id name } status { id name } owner { id name } }
           }
         }
         """
@@ -990,7 +990,7 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         q = """
         query Customer($id: String!) {
           customer(id: $id) {
-            id name slugId tier status owner { id name } createdAt updatedAt
+            id name slugId tier { id name } status { id name } owner { id name } createdAt updatedAt
           }
         }
         """
@@ -1055,7 +1055,7 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         q = """
         query Releases($first: Int, $filter: ReleaseFilter) {
           releases(first: $first, filter: $filter) {
-            nodes { id name description version stage targetDate createdAt url }
+            nodes { id name description version stage { id name } targetDate createdAt url }
           }
         }
         """
@@ -1068,7 +1068,7 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         q = """
         query Release($id: String!) {
           release(id: $id) {
-            id name description version stage startDate targetDate completedAt createdAt url
+            id name description version stage { id name } startDate targetDate completedAt createdAt url
           }
         }
         """
@@ -1199,7 +1199,7 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         q = """
         query ReleaseNote($id: String!) {
           releaseNote(id: $id) {
-            id title url content createdAt updatedAt
+            id title url documentContent { id content } createdAt updatedAt
           }
         }
         """
@@ -1261,6 +1261,7 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         response_type: str = "response",
         ephemeral: bool = False,
         signal: str | None = None,
+        signal_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create an agent activity response for a Linear Agent session.
 
@@ -1276,7 +1277,33 @@ mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
         if ephemeral:
             input_payload["ephemeral"] = True
         if signal:
+            if signal not in {"continue", "select", "auth"}:
+                raise ValueError("Unsupported agent-to-user signal")
+            if (signal == "continue") != (response_type == "response"):
+                raise ValueError("continue requires a response activity")
+            if signal in {"select", "auth"} and response_type != "elicitation":
+                raise ValueError("select/auth require an elicitation activity")
+            if signal == "select":
+                options = (signal_metadata or {}).get("options")
+                if (
+                    not isinstance(options, list)
+                    or not 1 <= len(options) <= 100
+                    or any(
+                        not isinstance(option, dict)
+                        or not isinstance(option.get("value"), str)
+                        or not 1 <= len(option["value"].strip()) <= 256
+                        or ("label" in option and (not isinstance(option["label"], str) or len(option["label"]) > 256))
+                        for option in options
+                    )
+                ):
+                    raise ValueError("select requires 1–100 nonempty options")
+            if signal == "auth" and not (signal_metadata or {}).get("url"):
+                raise ValueError("auth requires a URL")
             input_payload["signal"] = signal
+        if signal_metadata is not None:
+            if signal not in {"select", "auth"}:
+                raise ValueError("signalMetadata is only valid with select/auth")
+            input_payload["signalMetadata"] = signal_metadata
         return await self._mutate(
             AGENT_ACTIVITY_CREATE_MUTATION,
             {"input": input_payload},
